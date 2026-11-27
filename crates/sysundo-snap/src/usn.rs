@@ -13,9 +13,10 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, ExtendedFileIdType, FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_GENERIC_READ, FILE_ID_128, FILE_ID_DESCRIPTOR, FILE_ID_DESCRIPTOR_0,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdType,
-    GetFinalPathNameByHandleW, OPEN_EXISTING, OpenFileById, VOLUME_NAME_DOS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_ID_128, FILE_ID_DESCRIPTOR,
+    FILE_ID_DESCRIPTOR_0, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FileIdType, GETFINALPATHNAMEBYHANDLE_FLAGS, GetFinalPathNameByHandleW,
+    OPEN_EXISTING, OpenFileById, VOLUME_NAME_DOS, VOLUME_NAME_NT,
 };
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Ioctl::{
@@ -239,7 +240,7 @@ impl WinPathResolver {
         })
     }
 
-    fn open_and_resolve(volume: HANDLE, file_id: FileId) -> Option<String> {
+    fn open_and_resolve(volume: HANDLE, file_id: FileId, prefer_nt: bool) -> Option<String> {
         let desc = file_id.to_descriptor();
         // SAFETY: `volume` is a valid volume handle and `desc` is properly initialized.
         let h = unsafe {
@@ -249,57 +250,85 @@ impl WinPathResolver {
                 FILE_READ_ATTRIBUTES.0,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 None,
-                FILE_FLAG_BACKUP_SEMANTICS,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
             )
         }
         .ok()?;
         let guard = OwnedHandle(h);
+        if prefer_nt {
+            // VSS shadow-copy volumes have no DOS drive letter, so `VOLUME_NAME_DOS` fails with
+            // `ERROR_PATH_NOT_FOUND`; query `VOLUME_NAME_NT` first and fall back to DOS if needed.
+            Self::query_final_path(guard.raw(), VOLUME_NAME_NT)
+                .or_else(|| Self::query_final_path(guard.raw(), VOLUME_NAME_DOS))
+        } else {
+            Self::query_final_path(guard.raw(), VOLUME_NAME_DOS)
+                .or_else(|| Self::query_final_path(guard.raw(), VOLUME_NAME_NT))
+        }
+    }
+
+    fn query_final_path(handle: HANDLE, flags: GETFINALPATHNAMEBYHANDLE_FLAGS) -> Option<String> {
         let mut buf = vec![0u16; 512];
         loop {
-            // SAFETY: `guard.raw()` is a valid handle and `buf` is writable.
-            let len = unsafe { GetFinalPathNameByHandleW(guard.raw(), &mut buf, VOLUME_NAME_DOS) };
+            // SAFETY: `handle` is a valid handle and `buf` is writable.
+            let len = unsafe { GetFinalPathNameByHandleW(handle, &mut buf, flags) };
             if len == 0 {
                 return None;
             }
             if (len as usize) < buf.len() {
-                let s = String::from_utf16_lossy(&buf[..len as usize]);
-                return Some(s);
+                return Some(String::from_utf16_lossy(&buf[..len as usize]));
             }
             buf.resize(len as usize + 1, 0);
         }
     }
 
-    fn normalize_dos_path(&self, raw: &str, snap_prefix: Option<&str>) -> PathBuf {
-        let stripped = raw.strip_prefix(r"\\?\").unwrap_or(raw);
+    fn normalize_resolved_path(&self, raw: &str, snap_prefix: Option<&str>) -> Option<PathBuf> {
         if let Some(prefix) = snap_prefix {
-            let p_no_ext = prefix.strip_prefix(r"\\?\").unwrap_or(prefix);
-            let p_lower = p_no_ext.to_ascii_lowercase();
-            let s_lower = stripped.to_ascii_lowercase();
-            if s_lower.starts_with(&p_lower) {
-                let rel = stripped[p_no_ext.len()..].trim_start_matches('\\');
-                return if rel.is_empty() {
-                    self.root.clone()
-                } else {
-                    self.root.join(rel)
-                };
-            }
-            // Shadow copy `GetFinalPathNameByHandleW` may also return `\Device\HarddiskVolumeShadowCopyN\...`.
-            let dev_only = p_no_ext
-                .strip_prefix("GLOBALROOT\\")
-                .or_else(|| p_no_ext.strip_prefix("globalroot\\"))
-                .unwrap_or(p_no_ext);
-            let dev_lower = dev_only.to_ascii_lowercase();
-            if s_lower.starts_with(&dev_lower) {
-                let rel = stripped[dev_only.len()..].trim_start_matches('\\');
-                return if rel.is_empty() {
-                    self.root.clone()
-                } else {
-                    self.root.join(rel)
-                };
-            }
+            return remap_shadow_path(raw, prefix, &self.root);
         }
-        PathBuf::from(stripped)
+        let stripped = raw.strip_prefix(r"\\?\").unwrap_or(raw);
+        Some(PathBuf::from(stripped))
     }
+}
+
+/// Remap an NT or GLOBALROOT shadow-copy path (e.g.
+/// `\Device\HarddiskVolumeShadowCopy3\Users\User\file.txt` returned by
+/// `GetFinalPathNameByHandleW(..., VOLUME_NAME_NT)`) onto `volume_root` (e.g. `C:\`),
+/// enforcing an exact path boundary after the shadow-copy device prefix.
+pub(crate) fn remap_shadow_path(raw: &str, snap_prefix: &str, volume_root: &Path) -> Option<PathBuf> {
+    let raw_norm = normalize_nt_prefix(raw);
+    let snap_owned = normalize_nt_prefix(snap_prefix);
+    let snap_norm = snap_owned.trim_end_matches('\\');
+    if snap_norm.is_empty() {
+        return None;
+    }
+    let raw_lower = raw_norm.to_ascii_lowercase();
+    let snap_lower = snap_norm.to_ascii_lowercase();
+
+    if raw_lower == snap_lower {
+        return Some(volume_root.to_path_buf());
+    }
+    if raw_lower.starts_with(&snap_lower)
+        && raw_norm.as_bytes().get(snap_norm.len()) == Some(&b'\\')
+    {
+        let rel = raw_norm[snap_norm.len()..].trim_start_matches('\\');
+        return if rel.is_empty() {
+            Some(volume_root.to_path_buf())
+        } else {
+            Some(volume_root.join(rel))
+        };
+    }
+    None
+}
+
+fn normalize_nt_prefix(s: &str) -> String {
+    let replaced = s.replace('/', "\\");
+    let rest = replaced.strip_prefix(r"\\?\").unwrap_or(&replaced);
+    let rest = if rest.len() >= 10 && rest[..10].eq_ignore_ascii_case("GLOBALROOT") {
+        &rest[10..]
+    } else {
+        rest
+    };
+    rest.trim_start_matches('\\').to_string()
 }
 
 impl PathResolver for WinPathResolver {
@@ -307,12 +336,12 @@ impl PathResolver for WinPathResolver {
         if let Some(cached) = self.cache.get(&file_id) {
             return cached.clone();
         }
-        let resolved = Self::open_and_resolve(self.live_volume.raw(), file_id)
-            .map(|p| self.normalize_dos_path(&p, None))
+        let resolved = Self::open_and_resolve(self.live_volume.raw(), file_id, false)
+            .and_then(|p| self.normalize_resolved_path(&p, None))
             .or_else(|| {
                 self.snapshot_volume.as_ref().and_then(|(h, dev)| {
-                    Self::open_and_resolve(h.raw(), file_id)
-                        .map(|p| self.normalize_dos_path(&p, Some(dev)))
+                    Self::open_and_resolve(h.raw(), file_id, true)
+                        .and_then(|p| self.normalize_resolved_path(&p, Some(dev)))
                 })
             });
         self.cache.insert(file_id, resolved.clone());
@@ -1685,6 +1714,54 @@ mod tests {
             }
         );
         assert!(changes[1].drift_before_checkpoint);
+    }
+
+    #[test]
+    fn remaps_shadow_copy_nt_and_globalroot_paths_with_boundary_checks() {
+        let root = Path::new(r"C:\");
+        let snap = r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy1";
+
+        // VOLUME_NAME_NT returns `\Device\HarddiskVolumeShadowCopy1\...`
+        assert_eq!(
+            remap_shadow_path(
+                r"\Device\HarddiskVolumeShadowCopy1\Users\User\deleted.txt",
+                snap,
+                root,
+            ),
+            Some(PathBuf::from(r"C:\Users\User\deleted.txt"))
+        );
+
+        // GLOBALROOT-prefixed path also remaps cleanly
+        assert_eq!(
+            remap_shadow_path(
+                r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy1\Users\User\deleted.txt",
+                snap,
+                root,
+            ),
+            Some(PathBuf::from(r"C:\Users\User\deleted.txt"))
+        );
+
+        // Shadow copy root maps to volume root
+        assert_eq!(
+            remap_shadow_path(r"\Device\HarddiskVolumeShadowCopy1", snap, root),
+            Some(PathBuf::from(r"C:\"))
+        );
+
+        // Prefix collision (ShadowCopy1 vs ShadowCopy10) must NOT match
+        assert_eq!(
+            remap_shadow_path(
+                r"\Device\HarddiskVolumeShadowCopy10\Users\User\other.txt",
+                snap,
+                root,
+            ),
+            None
+        );
+
+        // Unrelated volume must NOT match
+        assert_eq!(
+            remap_shadow_path(r"\Device\HarddiskVolume3\Windows\win.ini", snap, root),
+            None
+        );
     }
 
     /// Elevated integration test: marks C:'s USN journal, creates/modifies/renames a temp file,
