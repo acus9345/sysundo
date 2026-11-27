@@ -6,48 +6,153 @@
 //! - `undo_preview`
 //! - `undo_apply` (MUST provide a `plan` ID from `undo_preview`; refuses without one)
 //!
-//! Privacy guarantee: MCP replies contain only paths/targets, kinds, classes, attribution,
-//! actions, and outcomes — NEVER raw file contents or clipboard bytes.
+//! Hardening & privacy guarantees:
+//! - Bounded stdin line reads (`MAX_MCP_LINE_BYTES` = 4 MiB) returning a JSON-RPC error on
+//!   overflow without unbounded memory allocation.
+//! - Strict argument validation: unknown `kinds`/`tier` or wrong-typed `only`/`pids`/scalars are
+//!   rejected instead of silently dropped.
+//! - Replies contain only paths/targets, kinds, classes, attribution, actions, and outcomes —
+//!   NEVER raw file contents, registry value data, or clipboard bytes.
 
 use crate::cli::TierArg;
-use crate::render::{SafePlanView, SafeStepReportView};
+use crate::render::{SafeHistoryView, SafePlanView, SafeStepReportView};
 use crate::wiring::{AppContext, CheckpointOpts};
-use serde_json::{Value, json};
-use std::io::{BufRead, Write};
-use sysundo_core::model::{Kind, Scope, StepOutcome};
+use serde_json::{Map, Value, json};
+use std::io::{self, BufRead, Write};
+use sysundo_core::model::{Kind, Scope};
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+
+/// Hard upper bound for one JSON-RPC request line on stdin (4 MiB).
+pub const MAX_MCP_LINE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Run the stdio JSON-RPC MCP server loop over arbitrary reader/writer streams (testable in-memory).
 pub fn run_mcp_io<R: BufRead, W: Write>(
     reader: R,
-    mut writer: W,
+    writer: W,
     ctx: &AppContext,
 ) -> Result<(), String> {
-    for line_res in reader.lines() {
-        let line = line_res.map_err(|e| format!("MCP stdin read error: {e}"))?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let msg: Value = match serde_json::from_str(trimmed) {
-            Ok(v) => v,
-            Err(e) => {
+    run_mcp_io_with_limit(reader, writer, ctx, MAX_MCP_LINE_BYTES)
+}
+
+/// Run the MCP loop with an explicit maximum line size in bytes.
+pub fn run_mcp_io_with_limit<R: BufRead, W: Write>(
+    mut reader: R,
+    mut writer: W,
+    ctx: &AppContext,
+    max_line_bytes: usize,
+) -> Result<(), String> {
+    loop {
+        match read_bounded_line(&mut reader, max_line_bytes)
+            .map_err(|e| format!("MCP stdin read error: {e}"))?
+        {
+            BoundedLine::Eof => break,
+            BoundedLine::TooLong => {
                 let err = json!({
                     "jsonrpc": "2.0",
                     "id": Value::Null,
-                    "error": { "code": -32700, "message": format!("parse error: {e}") }
+                    "error": {
+                        "code": -32600,
+                        "message": format!("request line exceeds {max_line_bytes} byte limit")
+                    }
                 });
                 write_json_line(&mut writer, &err)?;
-                continue;
             }
-        };
+            BoundedLine::Line(raw) => {
+                let line = match String::from_utf8(raw) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let err = json!({
+                            "jsonrpc": "2.0",
+                            "id": Value::Null,
+                            "error": { "code": -32700, "message": format!("invalid UTF-8: {e}") }
+                        });
+                        write_json_line(&mut writer, &err)?;
+                        continue;
+                    }
+                };
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let msg: Value = match serde_json::from_str(trimmed) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let err = json!({
+                            "jsonrpc": "2.0",
+                            "id": Value::Null,
+                            "error": { "code": -32700, "message": format!("parse error: {e}") }
+                        });
+                        write_json_line(&mut writer, &err)?;
+                        continue;
+                    }
+                };
 
-        if let Some(resp) = handle_rpc_message(&msg, ctx) {
-            write_json_line(&mut writer, &resp)?;
+                if let Some(resp) = handle_rpc_message(&msg, ctx) {
+                    write_json_line(&mut writer, &resp)?;
+                }
+            }
         }
     }
     Ok(())
+}
+
+enum BoundedLine {
+    Eof,
+    Line(Vec<u8>),
+    TooLong,
+}
+
+/// Read one `\n`-delimited line while capping buffered bytes at `max_bytes`.
+/// When a line exceeds `max_bytes`, drains the remainder of the line up to `\n`/EOF without
+/// allocating so subsequent requests remain cleanly framed.
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<BoundedLine> {
+    let mut buf = Vec::new();
+    let mut overflow = false;
+    let mut saw_any = false;
+
+    loop {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            if !saw_any {
+                return Ok(BoundedLine::Eof);
+            }
+            return Ok(if overflow {
+                BoundedLine::TooLong
+            } else {
+                BoundedLine::Line(buf)
+            });
+        }
+        saw_any = true;
+
+        let (slice, found_nl, consume_len) = match chunk.iter().position(|&b| b == b'\n') {
+            Some(pos) => (&chunk[..pos], true, pos + 1),
+            None => (chunk, false, chunk.len()),
+        };
+
+        if !overflow {
+            let trimmed = if found_nl && slice.ends_with(b"\r") {
+                &slice[..slice.len() - 1]
+            } else {
+                slice
+            };
+            if buf.len().saturating_add(trimmed.len()) > max_bytes {
+                overflow = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(trimmed);
+            }
+        }
+
+        reader.consume(consume_len);
+        if found_nl {
+            return Ok(if overflow {
+                BoundedLine::TooLong
+            } else {
+                BoundedLine::Line(buf)
+            });
+        }
+    }
 }
 
 fn write_json_line<W: Write>(writer: &mut W, value: &Value) -> Result<(), String> {
@@ -174,16 +279,18 @@ fn handle_tool_call(params: &Value, ctx: &AppContext) -> Result<Value, (i32, Str
         .get("name")
         .and_then(Value::as_str)
         .ok_or_else(|| (-32602, "missing tool `name`".to_string()))?;
-    let args = params
-        .get("arguments")
-        .cloned()
-        .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+    let args = match params.get("arguments") {
+        None | Some(Value::Null) => Value::Object(Map::new()),
+        Some(v @ Value::Object(_)) => v.clone(),
+        Some(_) => return Err((-32602, "`arguments` must be a JSON object".to_string())),
+    };
+    let map = args.as_object().expect("validated object");
 
     let outcome = match name {
-        "checkpoint" => call_checkpoint(&args, ctx),
-        "history" => call_history(&args, ctx),
-        "undo_preview" => call_undo_preview(&args, ctx),
-        "undo_apply" => call_undo_apply(&args, ctx),
+        "checkpoint" => call_checkpoint(map, ctx),
+        "history" => call_history(map, ctx),
+        "undo_preview" => call_undo_preview(map, ctx),
+        "undo_apply" => call_undo_apply(map, ctx),
         other => return Err((-32602, format!("unknown tool: {other}"))),
     };
 
@@ -209,32 +316,123 @@ fn tool_err(message: &str) -> Value {
     })
 }
 
-fn call_checkpoint(args: &Value, ctx: &AppContext) -> Result<Value, String> {
-    let name = args
-        .get("name")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let agent = args
-        .get("agent")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let pids = args
-        .get("pids")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_u64().and_then(|p| u32::try_from(p).ok()))
-                .collect()
-        })
-        .unwrap_or_default();
-    let tier = args.get("tier").and_then(Value::as_str).and_then(|s| {
-        match s.to_ascii_lowercase().as_str() {
-            "auto" => Some(TierArg::Auto),
-            "a" => Some(TierArg::A),
-            "b" => Some(TierArg::B),
-            _ => None,
+fn opt_str(args: &Map<String, Value>, key: &str) -> Result<Option<String>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(format!("invalid argument `{key}`: expected a string")),
+    }
+}
+
+fn opt_bool(args: &Map<String, Value>, key: &str) -> Result<bool, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(format!("invalid argument `{key}`: expected a boolean")),
+    }
+}
+
+fn opt_u32_vec(args: &Map<String, Value>, key: &str) -> Result<Vec<u32>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for (idx, item) in arr.iter().enumerate() {
+                let Some(n) = item.as_u64().and_then(|p| u32::try_from(p).ok()) else {
+                    return Err(format!(
+                        "invalid argument `{key}[{idx}]`: expected a non-negative 32-bit integer PID"
+                    ));
+                };
+                out.push(n);
+            }
+            Ok(out)
         }
-    });
+        Some(_) => Err(format!("invalid argument `{key}`: expected an array of integers")),
+    }
+}
+
+fn opt_string_vec(args: &Map<String, Value>, key: &str) -> Result<Vec<String>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for (idx, item) in arr.iter().enumerate() {
+                let Some(s) = item.as_str() else {
+                    return Err(format!(
+                        "invalid argument `{key}[{idx}]`: expected a string"
+                    ));
+                };
+                out.push(s.to_string());
+            }
+            Ok(out)
+        }
+        Some(_) => Err(format!("invalid argument `{key}`: expected an array of strings")),
+    }
+}
+
+fn opt_tier(args: &Map<String, Value>, key: &str) -> Result<Option<TierArg>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => match s.to_ascii_lowercase().as_str() {
+            "auto" => Ok(Some(TierArg::Auto)),
+            "a" => Ok(Some(TierArg::A)),
+            "b" => Ok(Some(TierArg::B)),
+            _ => Err(format!(
+                "invalid argument `{key}`: unknown tier `{s}` (expected `auto`, `a`, or `b`)"
+            )),
+        },
+        Some(_) => Err(format!(
+            "invalid argument `{key}`: expected a string (`auto`, `a`, or `b`)"
+        )),
+    }
+}
+
+fn opt_kinds(args: &Map<String, Value>, key: &str) -> Result<Vec<Kind>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for (idx, item) in arr.iter().enumerate() {
+                let Some(s) = item.as_str() else {
+                    return Err(format!(
+                        "invalid argument `{key}[{idx}]`: expected a kind string"
+                    ));
+                };
+                let kind = parse_kind(s).ok_or_else(|| {
+                    format!(
+                        "invalid argument `{key}[{idx}]`: unknown kind `{s}` (expected fs, reg, windows, clipboard, or processes)"
+                    )
+                })?;
+                out.push(kind);
+            }
+            Ok(out)
+        }
+        Some(_) => Err(format!(
+            "invalid argument `{key}`: expected an array of kind strings"
+        )),
+    }
+}
+
+fn opt_limit(args: &Map<String, Value>, key: &str) -> Result<usize, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(20),
+        Some(v) => {
+            let Some(n) = v.as_u64() else {
+                return Err(format!("invalid argument `{key}`: expected an integer in 1..=200"));
+            };
+            if !(1..=200).contains(&n) {
+                return Err(format!("invalid argument `{key}`: {n} out of range 1..=200"));
+            }
+            Ok(n as usize)
+        }
+    }
+}
+
+fn call_checkpoint(args: &Map<String, Value>, ctx: &AppContext) -> Result<Value, String> {
+    let name = opt_str(args, "name")?;
+    let agent = opt_str(args, "agent")?;
+    let pids = opt_u32_vec(args, "pids")?;
+    let tier = opt_tier(args, "tier")?;
 
     let cp = ctx.create_checkpoint(CheckpointOpts {
         name,
@@ -253,86 +451,21 @@ fn call_checkpoint(args: &Value, ctx: &AppContext) -> Result<Value, String> {
     }))
 }
 
-fn call_history(args: &Value, ctx: &AppContext) -> Result<Value, String> {
-    let limit = args
-        .get("limit")
-        .and_then(Value::as_u64)
-        .map(|n| n.clamp(1, 200) as usize)
-        .unwrap_or(20);
-
+fn call_history(args: &Map<String, Value>, ctx: &AppContext) -> Result<Value, String> {
+    let limit = opt_limit(args, "limit")?;
     let checkpoints = ctx.store.checkpoints()?;
     let records = ctx.journal_records()?;
-
-    let cp_views: Vec<Value> = checkpoints
-        .iter()
-        .rev()
-        .take(limit)
-        .map(|cp| {
-            json!({
-                "id": cp.id,
-                "name": cp.name,
-                "tier": cp.tier,
-                "at_ms": cp.at_ms,
-                "actors": cp.actors.iter().map(|a| &a.name).collect::<Vec<_>>()
-            })
-        })
-        .collect();
-
-    let rec_views: Vec<Value> = records
-        .iter()
-        .rev()
-        .take(limit)
-        .map(|r| {
-            let done = r
-                .reports
-                .iter()
-                .filter(|s| s.outcome == StepOutcome::Done)
-                .count();
-            json!({
-                "plan_id": r.plan_id,
-                "checkpoint_id": r.checkpoint_id,
-                "at_ms": r.at_ms,
-                "done": done,
-                "total": r.reports.len()
-            })
-        })
-        .collect();
-
-    Ok(json!({
-        "checkpoints": cp_views,
-        "applied": rec_views
-    }))
+    let view = SafeHistoryView::from_history(&checkpoints, &records, limit);
+    serde_json::to_value(view).map_err(|e| format!("serialize history view failed: {e}"))
 }
 
-fn call_undo_preview(args: &Value, ctx: &AppContext) -> Result<Value, String> {
-    let cp_sel = args.get("checkpoint").and_then(Value::as_str);
-    let all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
-    let actor = args
-        .get("actor")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let only = args
-        .get("only")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
-    let kinds = args
-        .get("kinds")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().and_then(parse_kind))
-                .collect()
-        })
-        .unwrap_or_default();
-    let close_new = args
-        .get("close_new")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+fn call_undo_preview(args: &Map<String, Value>, ctx: &AppContext) -> Result<Value, String> {
+    let cp_sel = opt_str(args, "checkpoint")?;
+    let all = opt_bool(args, "all")?;
+    let actor = opt_str(args, "actor")?;
+    let only = opt_string_vec(args, "only")?;
+    let kinds = opt_kinds(args, "kinds")?;
+    let close_new = opt_bool(args, "close_new")?;
 
     let scope = Scope {
         all,
@@ -343,26 +476,23 @@ fn call_undo_preview(args: &Value, ctx: &AppContext) -> Result<Value, String> {
         close_new,
     };
 
-    let output = ctx.preview_undo(cp_sel, &scope)?;
+    let output = ctx.preview_undo(cp_sel.as_deref(), &scope)?;
     let safe_view = SafePlanView::from_output(&output);
     serde_json::to_value(safe_view).map_err(|e| format!("serialize plan view failed: {e}"))
 }
 
-fn call_undo_apply(args: &Value, ctx: &AppContext) -> Result<Value, String> {
-    let plan_id = args
-        .get("plan")
-        .and_then(Value::as_str)
+fn call_undo_apply(args: &Map<String, Value>, ctx: &AppContext) -> Result<Value, String> {
+    let plan_raw = opt_str(args, "plan")?;
+    let plan_id = plan_raw
+        .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| {
             "refused: `plan` ID is required for undo_apply; call `undo_preview` first and confirm with the user".to_string()
         })?;
 
-    let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
-    let close_new = args
-        .get("close_new")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let force = opt_bool(args, "force")?;
+    let close_new = opt_bool(args, "close_new")?;
 
     let scope = Scope {
         all: true,
@@ -498,6 +628,77 @@ mod tests {
 
         assert_eq!(lines[3]["id"], 4);
         assert_eq!(lines[3]["result"]["isError"], true);
+    }
+
+    #[test]
+    fn mcp_rejects_oversized_stdin_line_and_continues() {
+        let dir = tempdir().unwrap();
+        let ctx = test_context(dir.path(), vec![], vec![], Box::new(OfflineBroker));
+
+        let huge = format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"pad\":\"{}\"}}\n", "x".repeat(512));
+        let ok = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n";
+        let input = format!("{huge}{ok}");
+
+        let mut output = Vec::new();
+        run_mcp_io_with_limit(Cursor::new(input), &mut output, &ctx, 128).unwrap();
+
+        let lines: Vec<Value> = String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["error"]["code"], -32600);
+        assert!(lines[0]["error"]["message"].as_str().unwrap().contains("128"));
+        assert_eq!(lines[1]["id"], 2);
+        assert_eq!(lines[1]["result"], json!({}));
+    }
+
+    #[test]
+    fn mcp_rejects_unknown_kinds_tier_and_wrong_typed_items() {
+        let dir = tempdir().unwrap();
+        let ctx = test_context(dir.path(), vec![], vec![], Box::new(OfflineBroker));
+
+        let bad_cases = [
+            // Unknown tier
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "checkpoint", "arguments": { "tier": "z" } }
+            }),
+            // Wrong-typed PID item
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "checkpoint", "arguments": { "pids": [123, "not-a-pid"] } }
+            }),
+            // Negative PID item
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "checkpoint", "arguments": { "pids": [-5] } }
+            }),
+            // Unknown kind
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "undo_preview", "arguments": { "kinds": ["fs", "bogus"] } }
+            }),
+            // Wrong-typed `only` item
+            json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": { "name": "undo_preview", "arguments": { "only": ["*.rs", 42] } }
+            }),
+            // Wrong-typed `only` (not array)
+            json!({
+                "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                "params": { "name": "undo_preview", "arguments": { "only": "*.rs" } }
+            }),
+        ];
+
+        for req in &bad_cases {
+            let resp = handle_rpc_message(req, &ctx).unwrap();
+            assert_eq!(
+                resp["result"]["isError"], true,
+                "expected rejection for request {req}, got {resp}"
+            );
+        }
     }
 
     #[test]

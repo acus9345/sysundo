@@ -105,7 +105,13 @@ pub struct AppContext {
 impl AppContext {
     /// Wire the default runtime: S1 store + planner, S4 filesystem/registry layers (Tier A
     /// locally, Tier B through the broker), S5 app-state layers, S3 broker client and service.
+    #[allow(dead_code)]
     pub fn open_default(store_dir: PathBuf, tier_arg: TierArg) -> Result<Self> {
+        Self::open_with_options(store_dir, tier_arg, false)
+    }
+
+    /// Wire the default runtime with explicit options (e.g. `--no-redo` forwarded to FS/Reg restorers).
+    pub fn open_with_options(store_dir: PathBuf, tier_arg: TierArg, no_redo: bool) -> Result<Self> {
         let fs_store = Arc::new(FsStore::open(store_dir.clone())?);
         let store: Arc<dyn Store> = fs_store.clone();
         let broker: Arc<dyn BrokerClient> = Arc::new(NamedPipeBrokerClient::default());
@@ -122,8 +128,16 @@ impl AppContext {
             Box::new(ProcessLayer::new(store.clone())),
         ];
         let restorers: Vec<Box<dyn Restorer>> = vec![
-            Box::new(FsRestorer::new(fs_store.clone()).with_snapshot_reader(Arc::new(PipeSnapshotReader::default()))),
-            Box::new(RegRestorer::new(fs_store.clone()).with_snapshot_reader(Arc::new(PipeSnapshotRegReader::default()))),
+            Box::new(
+                FsRestorer::new(fs_store.clone())
+                    .with_snapshot_reader(Arc::new(PipeSnapshotReader::default()))
+                    .with_no_redo(no_redo),
+            ),
+            Box::new(
+                RegRestorer::new(fs_store.clone())
+                    .with_snapshot_reader(Arc::new(PipeSnapshotRegReader::default()))
+                    .with_no_redo(no_redo),
+            ),
             Box::new(WindowLayer::new(store.clone())),
             Box::new(ClipboardLayer::new(store.clone())),
             Box::new(ProcessLayer::new(store.clone())),

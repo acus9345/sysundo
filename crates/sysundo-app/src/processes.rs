@@ -5,6 +5,10 @@
 //! - `--close-new` only posts `WM_CLOSE` to top-level windows of newly started processes.
 //! - Denylisted processes (`sing-box.exe`, `singbox-watch.exe`, `proxy-tray.exe`, `multica.exe`,
 //!   `deskcrew.exe`) are NEVER closed.
+//! - PID-reuse TOCTOU protection: each `ProcessRecord` captures the process `creation_time`
+//!   (`GetProcessTimes`), `fingerprint` embeds it, and `verify_and_post_wm_close` holds an open
+//!   `PROCESS_QUERY_LIMITED_INFORMATION` handle across image + creation-time verification and
+//!   `PostMessageW(WM_CLOSE)` so Windows cannot reassign the PID in between.
 
 use crate::{load_app_state, now_ms, save_app_state};
 use serde::{Deserialize, Serialize};
@@ -23,17 +27,52 @@ pub struct ProcessRecord {
     pub pid: u32,
     pub parent_pid: u32,
     pub image: String,
+    /// Process creation timestamp (`FILETIME` 100 ns ticks since 1601-01-01 UTC) from
+    /// `GetProcessTimes`, used to detect PID reuse.
+    #[serde(default)]
+    pub creation_time: Option<u64>,
+}
+
+/// Outcome error for `ProcessBackend::verify_and_post_wm_close`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CloseError {
+    /// Expected safety refusal (process exited, PID reused, denylisted, no visible windows).
+    Refused(String),
+    /// Unexpected OS failure.
+    Failed(String),
 }
 
 /// Abstract OS backend for process listing and graceful `WM_CLOSE` posting.
 pub trait ProcessBackend {
     fn list_processes(&self) -> Result<Vec<ProcessRecord>>;
-    /// Post `WM_CLOSE` to top-level windows belonging to `pid` (returns count of windows messaged).
-    /// Must NEVER terminate a process.
-    fn post_wm_close(&self, pid: u32) -> std::result::Result<usize, String>;
+    /// Verify `pid` still matches `expected_image` and `expected_creation_time` while holding a
+    /// `PROCESS_QUERY_LIMITED_INFORMATION` handle across verification and `PostMessageW(WM_CLOSE)`,
+    /// returning the count of windows messaged. Must NEVER terminate a process.
+    fn verify_and_post_wm_close(
+        &self,
+        pid: u32,
+        expected_image: &str,
+        expected_creation_time: Option<u64>,
+    ) -> std::result::Result<usize, CloseError>;
 }
 
-/// Production Win32 process backend using Toolhelp32 + `PostMessageW(WM_CLOSE)`.
+/// RAII wrapper for a Win32 `HANDLE` that closes it on drop.
+struct OwnedHandle(windows_sys::Win32::Foundation::HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        if !self.0.is_null() {
+            // SAFETY: handle is valid and uniquely owned by this guard.
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Production Win32 process backend using Toolhelp32 + `GetProcessTimes` + handle-pinned
+/// `PostMessageW(WM_CLOSE)`.
 #[derive(Default, Debug, Clone, Copy)]
 pub struct Win32ProcessBackend;
 
@@ -42,13 +81,91 @@ impl ProcessBackend for Win32ProcessBackend {
         enumerate_win32_processes()
     }
 
-    fn post_wm_close(&self, pid: u32) -> std::result::Result<usize, String> {
+    fn verify_and_post_wm_close(
+        &self,
+        pid: u32,
+        expected_image: &str,
+        expected_creation_time: Option<u64>,
+    ) -> std::result::Result<usize, CloseError> {
         use windows_sys::core::BOOL;
-        use windows_sys::Win32::Foundation::{HWND, LPARAM};
+        use windows_sys::Win32::Foundation::{FILETIME, HWND, LPARAM};
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+            QueryFullProcessImageNameW,
+        };
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             EnumWindows, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_CLOSE,
         };
 
+        const STILL_ACTIVE: u32 = 259;
+
+        // Hold an open handle to `pid` across verification AND `PostMessageW(WM_CLOSE)` so the
+        // Windows kernel cannot recycle the PID to another process while we send messages.
+        // SAFETY: handle is checked for null and wrapped in `OwnedHandle`.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return Err(CloseError::Refused(
+                "process already exited or cannot be opened".into(),
+            ));
+        }
+        let _guard = OwnedHandle(handle);
+
+        // 1. Confirm process is still running.
+        let mut exit_code: u32 = 0;
+        // SAFETY: `_guard` keeps `handle` open and valid.
+        if unsafe { GetExitCodeProcess(handle, &mut exit_code) } == 0 {
+            return Err(CloseError::Failed("GetExitCodeProcess failed".into()));
+        }
+        if exit_code != STILL_ACTIVE {
+            return Err(CloseError::Refused("process already exited".into()));
+        }
+
+        // 2. Verify live image name and re-check denylist while handle is held.
+        let mut buf = [0u16; 1024];
+        let mut size = buf.len() as u32;
+        // SAFETY: `buf` is valid UTF-16 output storage of length `size`.
+        let ok_name = unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut size) };
+        if ok_name == 0 || size == 0 {
+            return Err(CloseError::Refused(
+                "could not verify process image name".into(),
+            ));
+        }
+        let full = String::from_utf16_lossy(&buf[..size as usize]);
+        let actual_image = full.rsplit(['\\', '/']).next().unwrap_or(&full);
+        if denylist::process_denied(actual_image) {
+            return Err(CloseError::Refused("denied: protected process".into()));
+        }
+        if !actual_image.eq_ignore_ascii_case(expected_image) {
+            return Err(CloseError::Refused(
+                "PID reused by a different process image".into(),
+            ));
+        }
+
+        // 3. Verify creation time via `GetProcessTimes` while handle is held.
+        let mut ct = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut exit_t = ct;
+        let mut kernel_t = ct;
+        let mut user_t = ct;
+        // SAFETY: all four `FILETIME` pointers are valid stack locals and `handle` is open.
+        if unsafe { GetProcessTimes(handle, &mut ct, &mut exit_t, &mut kernel_t, &mut user_t) } == 0
+        {
+            return Err(CloseError::Refused(
+                "could not verify process creation time".into(),
+            ));
+        }
+        let actual_ct = filetime_to_u64(ct);
+        if let Some(expected_ct) = expected_creation_time {
+            if actual_ct != expected_ct {
+                return Err(CloseError::Refused(
+                    "PID reused: process creation time changed".into(),
+                ));
+            }
+        }
+
+        // 4. While `_guard` still pins `pid`, post `WM_CLOSE` to visible top-level windows.
         struct State {
             target_pid: u32,
             posted: usize,
@@ -73,15 +190,54 @@ impl ProcessBackend for Win32ProcessBackend {
             target_pid: pid,
             posted: 0,
         };
-        // SAFETY: `state` outlives the synchronous `EnumWindows` invocation.
+        // SAFETY: `state` outlives the synchronous `EnumWindows` invocation, and `_guard`
+        // remains open throughout.
         unsafe {
             EnumWindows(Some(close_proc), (&mut state as *mut State) as LPARAM);
+        }
+
+        if state.posted == 0 {
+            return Err(CloseError::Refused(
+                "process has no visible windows to send WM_CLOSE (never kills)".into(),
+            ));
         }
         Ok(state.posted)
     }
 }
 
-/// Enumerate running processes using `CreateToolhelp32Snapshot`.
+fn filetime_to_u64(ft: windows_sys::Win32::Foundation::FILETIME) -> u64 {
+    ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
+}
+
+fn query_process_creation_time(pid: u32) -> Option<u64> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    if pid == 0 {
+        return None;
+    }
+    // SAFETY: handle is wrapped in `OwnedHandle` so it is always closed.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return None;
+    }
+    let _guard = OwnedHandle(handle);
+
+    let mut ct = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut exit_t = ct;
+    let mut kernel_t = ct;
+    let mut user_t = ct;
+    // SAFETY: valid `FILETIME` pointers and open handle.
+    let ok = unsafe { GetProcessTimes(handle, &mut ct, &mut exit_t, &mut kernel_t, &mut user_t) };
+    (ok != 0).then(|| filetime_to_u64(ct))
+}
+
+/// Enumerate running processes using `CreateToolhelp32Snapshot` and record `creation_time`.
 pub fn enumerate_win32_processes() -> Result<Vec<ProcessRecord>> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -108,10 +264,13 @@ pub fn enumerate_win32_processes() -> Result<Vec<ProcessRecord>> {
                     .position(|&c| c == 0)
                     .unwrap_or(entry.szExeFile.len());
                 let image = String::from_utf16_lossy(&entry.szExeFile[..nul_pos]);
+                let pid = entry.th32ProcessID;
+                let creation_time = query_process_creation_time(pid);
                 out.push(ProcessRecord {
-                    pid: entry.th32ProcessID,
+                    pid,
                     parent_pid: entry.th32ParentProcessID,
                     image,
+                    creation_time,
                 });
                 if Process32NextW(snap, &mut entry) == 0 {
                     break;
@@ -132,6 +291,22 @@ pub fn current_parent_pid() -> Option<u32> {
         .find(|p| p.pid == my_pid)
         .map(|p| p.parent_pid)
         .filter(|&ppid| ppid != 0)
+}
+
+fn format_process_fingerprint(pid: u32, image: &str, creation_time: Option<u64>) -> Fingerprint {
+    match creation_time {
+        Some(ct) => Fingerprint::Value(format!("pid:{pid}:{}:{ct}", image.to_lowercase())),
+        None => Fingerprint::Value(format!("pid:{pid}:{}", image.to_lowercase())),
+    }
+}
+
+/// Extract `creation_time` from a process fingerprint formatted as `pid:<pid>:<image>:<ct>`.
+fn parse_fingerprint_creation_time(fp: &Fingerprint, pid: u32, image: &str) -> Option<u64> {
+    let Fingerprint::Value(text) = fp else {
+        return None;
+    };
+    let prefix = format!("pid:{pid}:{}:", image.to_lowercase());
+    text.strip_prefix(&prefix)?.parse::<u64>().ok()
 }
 
 /// `ChangeSource` + `Restorer` for `Kind::Processes`.
@@ -177,10 +352,10 @@ impl ChangeSource for ProcessLayer {
             return Ok(Vec::new());
         }
 
-        let baseline_pids: HashSet<(u32, String)> = state
+        let baseline: HashSet<(u32, String, Option<u64>)> = state
             .processes
             .iter()
-            .map(|p| (p.pid, p.image.to_lowercase()))
+            .map(|p| (p.pid, p.image.to_lowercase(), p.creation_time))
             .collect();
 
         let current = self.backend.list_processes()?;
@@ -190,7 +365,11 @@ impl ChangeSource for ProcessLayer {
             if proc_rec.pid == 0 || proc_rec.pid == self.self_pid {
                 continue;
             }
-            if baseline_pids.contains(&(proc_rec.pid, proc_rec.image.to_lowercase())) {
+            if baseline.contains(&(
+                proc_rec.pid,
+                proc_rec.image.to_lowercase(),
+                proc_rec.creation_time,
+            )) {
                 continue;
             }
             if denylist::process_denied(&proc_rec.image) {
@@ -251,14 +430,11 @@ impl Restorer for ProcessLayer {
             return Ok(Fingerprint::Unknown);
         };
         let list = self.backend.list_processes()?;
-        if list
+        if let Some(rec) = list
             .iter()
-            .any(|p| p.pid == *pid && p.image.eq_ignore_ascii_case(image))
+            .find(|p| p.pid == *pid && p.image.eq_ignore_ascii_case(image))
         {
-            Ok(Fingerprint::Value(format!(
-                "pid:{pid}:{}",
-                image.to_lowercase()
-            )))
+            Ok(format_process_fingerprint(*pid, image, rec.creation_time))
         } else {
             Ok(Fingerprint::Absent)
         }
@@ -297,29 +473,12 @@ impl Restorer for ProcessLayer {
             };
         }
 
-        // Verify the PID still belongs to the same image before sending WM_CLOSE (guard PID reuse).
-        match self.backend.list_processes() {
-            Ok(list)
-                if list
-                    .iter()
-                    .any(|p| p.pid == *pid && p.image.eq_ignore_ascii_case(image)) => {}
-            Ok(_) => {
-                return StepReport {
-                    target: step.change.target.clone(),
-                    outcome: StepOutcome::Refused("process already exited or PID reused".into()),
-                    redo: None,
-                };
-            }
-            Err(e) => {
-                return StepReport {
-                    target: step.change.target.clone(),
-                    outcome: StepOutcome::Failed(e),
-                    redo: None,
-                };
-            }
-        }
+        let expected_ct = parse_fingerprint_creation_time(&step.now, *pid, image);
 
-        match self.backend.post_wm_close(*pid) {
+        match self
+            .backend
+            .verify_and_post_wm_close(*pid, image, expected_ct)
+        {
             Ok(0) => StepReport {
                 target: step.change.target.clone(),
                 outcome: StepOutcome::Refused(
@@ -332,7 +491,12 @@ impl Restorer for ProcessLayer {
                 outcome: StepOutcome::Done,
                 redo: None,
             },
-            Err(reason) => StepReport {
+            Err(CloseError::Refused(reason)) => StepReport {
+                target: step.change.target.clone(),
+                outcome: StepOutcome::Refused(reason),
+                redo: None,
+            },
+            Err(CloseError::Failed(reason)) => StepReport {
                 target: step.change.target.clone(),
                 outcome: StepOutcome::Failed(reason),
                 redo: None,
@@ -406,7 +570,27 @@ mod tests {
         fn list_processes(&self) -> Result<Vec<ProcessRecord>> {
             Ok(self.procs.lock().unwrap().clone())
         }
-        fn post_wm_close(&self, pid: u32) -> std::result::Result<usize, String> {
+
+        fn verify_and_post_wm_close(
+            &self,
+            pid: u32,
+            expected_image: &str,
+            expected_creation_time: Option<u64>,
+        ) -> std::result::Result<usize, CloseError> {
+            let procs = self.procs.lock().unwrap();
+            let Some(rec) = procs.iter().find(|p| p.pid == pid) else {
+                return Err(CloseError::Refused("process exited".into()));
+            };
+            if !rec.image.eq_ignore_ascii_case(expected_image) {
+                return Err(CloseError::Refused("PID reused by different image".into()));
+            }
+            if let Some(exp_ct) = expected_creation_time {
+                if rec.creation_time != Some(exp_ct) {
+                    return Err(CloseError::Refused(
+                        "PID reused: creation time mismatch".into(),
+                    ));
+                }
+            }
             self.closed_pids.lock().unwrap().push(pid);
             Ok(1)
         }
@@ -434,6 +618,7 @@ mod tests {
             pid: 100,
             parent_pid: 4,
             image: "explorer.exe".into(),
+            creation_time: Some(1_000),
         }]));
         let closed = Arc::new(Mutex::new(Vec::new()));
 
@@ -454,16 +639,19 @@ mod tests {
             pid: 200,
             parent_pid: 100,
             image: "notepad.exe".into(),
+            creation_time: Some(2_000),
         });
         procs.lock().unwrap().push(ProcessRecord {
             pid: 201,
             parent_pid: 100,
             image: "proxy-tray.exe".into(),
+            creation_time: Some(2_001),
         });
         procs.lock().unwrap().push(ProcessRecord {
             pid: 202,
             parent_pid: 100,
             image: "multica.exe".into(),
+            creation_time: Some(2_002),
         });
 
         let changes = layer.changes(&cp).unwrap();
@@ -478,6 +666,7 @@ mod tests {
 
         let step = layer.plan_step(&cp, &changes[0]).unwrap();
         assert_eq!(step.action, RestoreAction::CloseWindows);
+        assert_eq!(step.now, Fingerprint::Value("pid:200:notepad.exe:2000".into()));
         let report = layer.apply(&step);
         assert_eq!(report.outcome, StepOutcome::Done);
         assert_eq!(*closed.lock().unwrap(), vec![200]);
@@ -503,5 +692,55 @@ mod tests {
         let refused = layer.apply(&evil_step);
         assert!(matches!(refused.outcome, StepOutcome::Refused(_)));
         assert_eq!(*closed.lock().unwrap(), vec![200]);
+    }
+
+    #[test]
+    fn pid_reuse_with_same_image_changes_fingerprint_and_is_refused() {
+        let store = MemStore::new();
+        let procs = Arc::new(Mutex::new(vec![ProcessRecord {
+            pid: 100,
+            parent_pid: 4,
+            image: "explorer.exe".into(),
+            creation_time: Some(1_000),
+        }]));
+        let closed = Arc::new(Mutex::new(Vec::new()));
+
+        let layer = ProcessLayer::with_backend(
+            store,
+            Box::new(MockProcBackend {
+                procs: procs.clone(),
+                closed_pids: closed.clone(),
+            }),
+            999,
+        );
+
+        let mut cp = blank_cp();
+        layer.capture(&mut cp).unwrap();
+
+        // Spawn notepad.exe with PID 300 at creation_time 5_000 and plan closing it.
+        procs.lock().unwrap().push(ProcessRecord {
+            pid: 300,
+            parent_pid: 100,
+            image: "notepad.exe".into(),
+            creation_time: Some(5_000),
+        });
+        let changes = layer.changes(&cp).unwrap();
+        let step = layer.plan_step(&cp, &changes[0]).unwrap();
+        assert_eq!(step.now, Fingerprint::Value("pid:300:notepad.exe:5000".into()));
+
+        // Simulate PID 300 exiting and a brand-new notepad.exe reusing PID 300 at creation_time 9_999.
+        procs.lock().unwrap()[1].creation_time = Some(9_999);
+
+        // Fingerprint detects the PID reuse.
+        let fp_after = layer.fingerprint(&changes[0].target).unwrap();
+        assert_ne!(fp_after, step.now);
+        assert_eq!(fp_after, Fingerprint::Value("pid:300:notepad.exe:9999".into()));
+
+        // Direct apply ALSO refuses because `verify_and_post_wm_close` checks creation_time.
+        let report = layer.apply(&step);
+        assert!(
+            matches!(report.outcome, StepOutcome::Refused(ref r) if r.contains("creation time"))
+        );
+        assert!(closed.lock().unwrap().is_empty());
     }
 }

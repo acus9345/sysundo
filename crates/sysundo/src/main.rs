@@ -14,7 +14,10 @@ mod wiring;
 use clap::Parser;
 use cli::{Cli, Commands, HooksAction};
 use doctor::{render_doctor, render_status};
-use render::{SafePlanView, SafeStepReportView, format_bytes, render_apply_reports, render_history, render_plan_table};
+use render::{
+    SafeHistoryView, SafePlanView, SafeStepReportView, format_bytes, render_apply_reports,
+    render_history, render_plan_table,
+};
 use serde_json::json;
 use std::io;
 use std::process::ExitCode;
@@ -42,7 +45,8 @@ fn run(cli: Cli) -> Result<(), String> {
         Some(dir) => dir,
         None => default_store_dir()?,
     };
-    let ctx = AppContext::open_default(store_dir, cli.tier)?;
+    let no_redo = matches!(cli.command, Commands::Undo { no_redo: true, .. });
+    let ctx = AppContext::open_with_options(store_dir, cli.tier, no_redo)?;
 
     // Cheap retention check on CLI startup (never print to stdout on `mcp`). Uses a grace window
     // for unreferenced blobs so concurrent in-flight checkpoints/applies cannot lose new blobs.
@@ -83,13 +87,10 @@ fn run(cli: Cli) -> Result<(), String> {
             let cps = ctx.store.checkpoints()?;
             let recs = ctx.journal_records()?;
             if cli.json {
-                let val = json!({
-                    "checkpoints": cps.into_iter().rev().take(n).collect::<Vec<_>>(),
-                    "applied": recs.into_iter().rev().take(n).collect::<Vec<_>>(),
-                });
+                let view = SafeHistoryView::from_history(&cps, &recs, n);
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?
+                    serde_json::to_string_pretty(&view).map_err(|e| e.to_string())?
                 );
             } else {
                 print!("{}", render_history(&cps, &recs, n));
@@ -106,7 +107,7 @@ fn run(cli: Cli) -> Result<(), String> {
             kinds,
             force,
             close_new,
-            no_redo: _,
+            no_redo: _no_redo_wired_in_context,
         } => {
             let scope = Scope {
                 all,
@@ -500,5 +501,115 @@ mod tests {
         let rendered = render_doctor(&doc);
         assert!(rendered.contains("Diagnostics:"));
         assert!(rendered.contains("VSS service:"));
+    }
+
+    #[test]
+    fn cli_pipeline_checkpoint_gc_background_preview_apply_redo() {
+        use sysundo_fs::{FsRestorer, FsSource};
+
+        let store_dir = tempdir().unwrap();
+        let work_dir = tempdir().unwrap();
+        let file_path = work_dir.path().join("notes.txt");
+        std::fs::write(&file_path, b"v1-before-agent").unwrap();
+
+        let store =
+            Arc::new(sysundo_core::store::FsStore::open(store_dir.path().to_path_buf()).unwrap());
+        let wins = Arc::new(Mutex::new(vec![WindowRecord {
+            image: "notepad.exe".into(),
+            class: "Notepad".into(),
+            title: "Doc - Notepad".into(),
+            rect: (10, 10, 510, 410),
+            show_cmd: 1,
+        }]));
+        let clip = Arc::new(Mutex::new(text_cb("clip-before")));
+
+        let mut ctx = test_context(
+            store_dir.path(),
+            vec![
+                Box::new(FsSource::new(store.clone(), vec![work_dir.path().to_path_buf()])),
+                Box::new(WindowLayer::with_backend(
+                    store.clone(),
+                    Box::new(FakeWindowBackend { wins: wins.clone() }),
+                )),
+                Box::new(ClipboardLayer::with_backend(
+                    store.clone(),
+                    Box::new(FakeClipBackend { state: clip.clone() }),
+                )),
+            ],
+            vec![
+                Box::new(FsRestorer::new(store.clone())),
+                Box::new(WindowLayer::with_backend(
+                    store.clone(),
+                    Box::new(FakeWindowBackend { wins: wins.clone() }),
+                )),
+                Box::new(ClipboardLayer::with_backend(
+                    store.clone(),
+                    Box::new(FakeClipBackend { state: clip.clone() }),
+                )),
+            ],
+            Box::new(OfflineBroker),
+        );
+        ctx.store = store.clone();
+        ctx.fs_store = store.clone();
+
+        // 1. Checkpoint.
+        let cp = ctx
+            .create_checkpoint(CheckpointOpts {
+                name: Some("e2e".into()),
+                agent: Some("claude".into()),
+                pids: vec![1111],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(cp.tier, Tier::A);
+
+        // 2. Simulate agent edits across file, window, and clipboard.
+        std::fs::write(&file_path, b"v2-after-agent").unwrap();
+        wins.lock().unwrap()[0].rect = (200, 200, 800, 700);
+        *clip.lock().unwrap() = text_cb("clip-after");
+
+        // 3. Run startup `gc_background()` (must NOT delete indirect blobs like manifest/app_state/clipboard).
+        ctx.fs_store.gc_background().unwrap();
+
+        // 4. Preview.
+        let all_scope = Scope {
+            all: true,
+            ..Default::default()
+        };
+        let preview = ctx.preview_undo(Some("e2e"), &all_scope).unwrap();
+        assert_eq!(preview.plan.steps.len(), 3);
+
+        // 5. Run `gc_background()` again before apply, then apply saved plan.
+        ctx.fs_store.gc_background().unwrap();
+        let (_, apply_reports) = ctx.apply_saved_plan(&preview.plan.id, &all_scope).unwrap();
+        assert_eq!(apply_reports.len(), 3);
+        assert!(apply_reports.iter().all(|r| r.outcome == StepOutcome::Done));
+        assert_eq!(std::fs::read(&file_path).unwrap(), b"v1-before-agent");
+        assert_eq!(wins.lock().unwrap()[0].rect, (10, 10, 510, 410));
+        assert_eq!(*clip.lock().unwrap(), text_cb("clip-before"));
+
+        // 6. Verify privacy-safe history view works after apply.
+        let cps = ctx.store.checkpoints().unwrap();
+        let recs = ctx.journal_records().unwrap();
+        let hist = SafeHistoryView::from_history(&cps, &recs, 10);
+        assert_eq!(hist.checkpoints.len(), 1);
+        assert_eq!(hist.applied.len(), 1);
+        assert_eq!(hist.applied[0].done, 3);
+
+        // 7. Run `gc_background()` before redo, then preview + apply redo.
+        ctx.fs_store.gc_background().unwrap();
+        let redo_plan = ctx.preview_redo(Some(&preview.plan.id)).unwrap();
+        assert_eq!(redo_plan.steps.len(), 3);
+        // Verify phase order: File (1) -> Window (5) -> Clipboard (6).
+        assert!(matches!(redo_plan.steps[0].change.target, Target::File { .. }));
+        assert!(matches!(redo_plan.steps[1].change.target, Target::Window { .. }));
+        assert_eq!(redo_plan.steps[2].change.target, Target::Clipboard);
+
+        let (_, redo_reports) = ctx.apply_saved_plan(&redo_plan.id, &all_scope).unwrap();
+        assert_eq!(redo_reports.len(), 3);
+        assert!(redo_reports.iter().all(|r| r.outcome == StepOutcome::Done));
+        assert_eq!(std::fs::read(&file_path).unwrap(), b"v2-after-agent");
+        assert_eq!(wins.lock().unwrap()[0].rect, (200, 200, 800, 700));
+        assert_eq!(*clip.lock().unwrap(), text_cb("clip-after"));
     }
 }

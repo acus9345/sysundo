@@ -449,11 +449,13 @@ mod tests {
                 pid: 4242,
                 parent_pid: 100,
                 image: "deskcrew.exe".into(),
+                creation_time: None,
             },
             ProcessRecord {
                 pid: 9999,
                 parent_pid: 100,
                 image: "notepad.exe".into(),
+                creation_time: None,
             },
         ];
         let actor = detect_deskcrew_actor(Some("sess-42"), &[], &procs).expect("actor");
