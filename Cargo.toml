@@ -1,0 +1,33 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/acus9345/sysundo"
+rust-version = "1.85"
+
+[workspace.dependencies]
+sysundo-core = { path = "crates/sysundo-core" }
+sysundo-snap = { path = "crates/sysundo-snap" }
+sysundo-etw = { path = "crates/sysundo-etw" }
+sysundo-broker = { path = "crates/sysundo-broker" }
+sysundo-fs = { path = "crates/sysundo-fs" }
+sysundo-reg = { path = "crates/sysundo-reg" }
+sysundo-app = { path = "crates/sysundo-app" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+windows = "0.62"
+windows-sys = "0.61"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

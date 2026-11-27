@@ -1,0 +1,24 @@
+[package]
+name = "sysundo"
+description = "Undo for AI agents across the whole Windows system: files, registry, window layout and clipboard"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "sysundo"
+path = "src/main.rs"
+
+[dependencies]
+sysundo-core.workspace = true
+sysundo-fs.workspace = true
+sysundo-reg.workspace = true
+sysundo-app.workspace = true
+sysundo-broker.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
