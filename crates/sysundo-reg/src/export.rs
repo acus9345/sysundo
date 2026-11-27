@@ -60,7 +60,16 @@ impl KeySnapshot {
 pub struct ExportKeyEntry {
     pub hive: Hive,
     pub key: String,
-    pub blob: BlobHash,
+    /// SHA-256 blob hash in `Store`, or `None` when `too_large` is true.
+    pub blob: Option<BlobHash>,
+    /// True when the serialized key exceeded `max_pre_image_bytes` at capture time so it is never
+    /// misclassified as newly `Created` -> `DeleteRegKey`.
+    #[serde(default)]
+    pub too_large: bool,
+    /// Unstored SHA-256 digest of the serialized `KeySnapshot` when `too_large` is true, used to
+    /// detect whether an oversized key changed without writing a > 50 MB blob.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
 }
 
 /// Tier A registry export stored as a single index blob referenced by `Checkpoint.registry`.
@@ -125,7 +134,9 @@ fn join_subkey(parent: &str, child: &str) -> String {
 }
 
 /// Export all configured scopes into `store` with per-key SHA-256 deduplication.
-/// Denied keys (`denylist::reg_denied`) are never opened or exported.
+/// Denied keys (`denylist::reg_denied`) and `REG_LINK` symlinks are never opened or exported.
+/// Oversized keys (> `max_pre_image_bytes`) are recorded with `blob: None, too_large: true` so
+/// they are never misclassified as newly created during diffing.
 pub fn export_scopes(
     roots: &[RegRootScope],
     store: &dyn Store,
@@ -175,18 +186,23 @@ fn walk_export(
         key: key.to_string(),
         values,
     };
-    let (bytes, _expected_hash) = snap.to_bytes_and_hash()?;
-    if bytes.len() as u64 <= max_pre_image_bytes {
-        let blob = store.put(&bytes)?;
-        out.insert(
-            export_map_key(hive, key),
-            ExportKeyEntry {
-                hive,
-                key: key.to_string(),
-                blob,
-            },
-        );
-    }
+    let (bytes, content_hash) = snap.to_bytes_and_hash()?;
+    let (blob, too_large, digest) = if bytes.len() as u64 <= max_pre_image_bytes {
+        (Some(store.put(&bytes)?), false, None)
+    } else {
+        (None, true, Some(content_hash))
+    };
+
+    out.insert(
+        export_map_key(hive, key),
+        ExportKeyEntry {
+            hive,
+            key: key.to_string(),
+            blob,
+            too_large,
+            digest,
+        },
+    );
 
     for sub in subkeys {
         let child = join_subkey(key, &sub);
@@ -286,13 +302,38 @@ pub fn diff_export(export: &RegistryExport, store: &dyn Store) -> Result<Vec<Cha
     for (map_id, live) in &live_map {
         match export.keys.get(map_id) {
             Some(old_entry) => {
-                // Per-key SHA-256 fast path: skip unchanged keys without reading store blob.
-                if old_entry.blob == live.hash {
+                if old_entry.too_large || old_entry.blob.is_none() {
+                    // Existing key exceeded cap at capture time: NEVER treat as newly Created.
+                    // Only report Modified if its digest actually changed.
+                    if old_entry
+                        .digest
+                        .as_deref()
+                        .is_some_and(|d| d != live.hash)
+                    {
+                        changes.push(Change {
+                            target: Target::RegKey {
+                                hive: live.hive,
+                                key: live.key.clone(),
+                            },
+                            kind: ChangeKind::Modified,
+                            attribution: Attribution::Unattributed,
+                            first_ms: now_ms,
+                            last_ms: now_ms,
+                            drift_before_checkpoint: false,
+                        });
+                    }
                     continue;
                 }
-                let blob_bytes = store.get(&old_entry.blob)?;
+                let Some(ref old_blob) = old_entry.blob else {
+                    continue;
+                };
+                // Per-key SHA-256 fast path: skip unchanged keys without reading store blob.
+                if *old_blob == live.hash {
+                    continue;
+                }
+                let blob_bytes = store.get(old_blob)?;
                 let old_snap: KeySnapshot = serde_json::from_slice(&blob_bytes)
-                    .map_err(|e| format!("decode KeySnapshot {} failed: {e}", old_entry.blob))?;
+                    .map_err(|e| format!("decode KeySnapshot {old_blob} failed: {e}"))?;
                 diff_values_in_key(
                     live.hive,
                     &live.key,
@@ -334,9 +375,26 @@ pub fn diff_export(export: &RegistryExport, store: &dyn Store) -> Result<Vec<Cha
         if live_map.contains_key(map_id) {
             continue;
         }
-        let blob_bytes = store.get(&old_entry.blob)?;
+        if old_entry.too_large || old_entry.blob.is_none() {
+            changes.push(Change {
+                target: Target::RegKey {
+                    hive: old_entry.hive,
+                    key: old_entry.key.clone(),
+                },
+                kind: ChangeKind::Deleted,
+                attribution: Attribution::Unattributed,
+                first_ms: now_ms,
+                last_ms: now_ms,
+                drift_before_checkpoint: false,
+            });
+            continue;
+        }
+        let Some(ref old_blob) = old_entry.blob else {
+            continue;
+        };
+        let blob_bytes = store.get(old_blob)?;
         let old_snap: KeySnapshot = serde_json::from_slice(&blob_bytes)
-            .map_err(|e| format!("decode KeySnapshot {} failed: {e}", old_entry.blob))?;
+            .map_err(|e| format!("decode KeySnapshot {old_blob} failed: {e}"))?;
 
         if old_snap.values.is_empty() {
             changes.push(Change {

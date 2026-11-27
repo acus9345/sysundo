@@ -6,7 +6,7 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use sysundo_core::traits::Result;
 use windows::Win32::Foundation::{
@@ -20,10 +20,10 @@ use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_ATTRIBUTE_SYSTEM, FILE_ATTRIBUTE_TEMPORARY, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES, FILE_ID_INFO, FILE_SHARE_DELETE,
-    FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FileIdInfo, GetFileAttributesW,
-    GetFileInformationByHandle, GetFileInformationByHandleEx, INVALID_FILE_ATTRIBUTES,
-    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_EXISTING,
-    REPLACEFILE_IGNORE_ACL_ERRORS, REPLACEFILE_IGNORE_MERGE_ERRORS, ReplaceFileW,
+    FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FileIdInfo,
+    GetFileAttributesW, GetFileInformationByHandle, GetFileInformationByHandleEx,
+    INVALID_FILE_ATTRIBUTES, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    OPEN_EXISTING, REPLACEFILE_IGNORE_ACL_ERRORS, REPLACEFILE_IGNORE_MERGE_ERRORS, ReplaceFileW,
     SetFileAttributesW, SetFileTime,
 };
 use windows::Win32::System::Com::{
@@ -178,7 +178,46 @@ pub fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     }
 }
 
-/// Query file or directory metadata (size, timestamps, attributes, NTFS file ID).
+/// Make `path` absolute syntactically without resolving symlinks or junctions.
+pub fn absolute_no_follow(path: &Path) -> PathBuf {
+    std::path::absolute(path)
+        .map(|p| strip_verbatim_prefix(&p))
+        .unwrap_or_else(|_| strip_verbatim_prefix(path))
+}
+
+/// Inspect every existing component along `path` (from drive/UNC root down to `path` itself)
+/// using `FILE_FLAG_OPEN_REPARSE_POINT`, returning the first reparse point (symlink/junction)
+/// encountered if any. Never follows symlinks.
+pub fn has_reparse_point_in_chain(path: &Path) -> Result<Option<PathBuf>> {
+    let abs = absolute_no_follow(path);
+    let mut cur = PathBuf::new();
+
+    for comp in abs.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => {
+                cur.push(comp.as_os_str());
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                cur.pop();
+            }
+            Component::Normal(seg) => {
+                cur.push(seg);
+                match query_file_meta(&cur) {
+                    Ok(Some(meta)) if meta.is_reparse_point => return Ok(Some(cur)),
+                    Ok(Some(_)) => {}
+                    Ok(None) => break,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+/// Query file or directory metadata (size, timestamps, attributes, NTFS file ID) without
+/// following symlinks or junctions (`FILE_FLAG_OPEN_REPARSE_POINT`).
 /// Returns `Ok(None)` if the path does not exist.
 pub fn query_file_meta(path: &Path) -> Result<Option<WinFileMeta>> {
     let wide = to_wide(path.as_os_str());
@@ -250,6 +289,7 @@ pub fn query_file_meta(path: &Path) -> Result<Option<WinFileMeta>> {
 }
 
 /// Apply creation/modification timestamps and user-restorable attributes to an existing path.
+/// Refuses reparse points and never follows symlinks (`FILE_FLAG_OPEN_REPARSE_POINT`).
 pub fn apply_file_times_and_attrs(
     path: &Path,
     created: Option<i64>,
@@ -258,9 +298,19 @@ pub fn apply_file_times_and_attrs(
 ) -> Result<()> {
     let wide = to_wide(path.as_os_str());
 
-    // Temporarily clear READONLY so we can set timestamps if needed.
-    // SAFETY: `wide` is NUL-terminated UTF-16.
+    // SAFETY: `wide` is NUL-terminated UTF-16. `GetFileAttributesW` inspects the reparse point
+    // itself without following symlinks.
     let current_attrs = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
+    if current_attrs != INVALID_FILE_ATTRIBUTES
+        && (current_attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+    {
+        return Err(format!(
+            "refusing to modify attributes/times on reparse point {}",
+            path.display()
+        ));
+    }
+
+    // Temporarily clear READONLY so we can set timestamps if needed.
     let was_readonly =
         current_attrs != INVALID_FILE_ATTRIBUTES && (current_attrs & FILE_ATTRIBUTE_READONLY.0) != 0;
     if was_readonly {
@@ -274,33 +324,49 @@ pub fn apply_file_times_and_attrs(
     }
 
     if created.is_some() || modified.is_some() {
-        // SAFETY: `wide` is NUL-terminated UTF-16.
-        let handle = unsafe {
-            CreateFileW(
-                PCWSTR(wide.as_ptr()),
-                FILE_WRITE_ATTRIBUTES.0,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                None,
-                OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS,
-                None,
-            )
-        }
-        .map_err(|e| format!("open for SetFileTime failed for {}: {e}", path.display()))?;
-        let owned = OwnedHandle(handle);
+        let time_res: Result<()> = (|| {
+            // SAFETY: `wide` is NUL-terminated UTF-16. `FILE_FLAG_OPEN_REPARSE_POINT` prevents
+            // following a symlink swapped in after the attribute check.
+            let handle = unsafe {
+                CreateFileW(
+                    PCWSTR(wide.as_ptr()),
+                    FILE_WRITE_ATTRIBUTES.0,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    None,
+                    OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                    None,
+                )
+            }
+            .map_err(|e| format!("open for SetFileTime failed for {}: {e}", path.display()))?;
+            let owned = OwnedHandle(handle);
 
-        let c_ft = created.map(i64_to_filetime);
-        let m_ft = modified.map(i64_to_filetime);
-        // SAFETY: `owned.0` is valid and pointers (when Some) point to valid stack FILETIME values.
-        unsafe {
-            SetFileTime(
-                owned.0,
-                c_ft.as_ref().map(|ft| ft as *const FILETIME),
-                None,
-                m_ft.as_ref().map(|ft| ft as *const FILETIME),
-            )
+            let c_ft = created.map(i64_to_filetime);
+            let m_ft = modified.map(i64_to_filetime);
+            // SAFETY: `owned.0` is valid and pointers (when Some) point to valid stack FILETIME values.
+            unsafe {
+                SetFileTime(
+                    owned.0,
+                    c_ft.as_ref().map(|ft| ft as *const FILETIME),
+                    None,
+                    m_ft.as_ref().map(|ft| ft as *const FILETIME),
+                )
+            }
+            .map_err(|e| format!("SetFileTime failed for {}: {e}", path.display()))
+        })();
+
+        if let Err(err) = time_res {
+            if was_readonly {
+                // SAFETY: `wide` is NUL-terminated UTF-16; restore READONLY on failure.
+                let _ = unsafe {
+                    SetFileAttributesW(
+                        PCWSTR(wide.as_ptr()),
+                        FILE_FLAGS_AND_ATTRIBUTES(current_attrs),
+                    )
+                };
+            }
+            return Err(err);
         }
-        .map_err(|e| format!("SetFileTime failed for {}: {e}", path.display()))?;
     }
 
     if let Some(raw_attrs) = attributes {
@@ -329,7 +395,7 @@ pub fn apply_file_times_and_attrs(
 
 /// Stage content into a unique temp file in `dest.parent()`, flush, atomically replace/move into
 /// `dest`, and apply timestamps & attributes. Preserves existing ACLs when replacing an existing
-/// file via `ReplaceFileW`.
+/// file via `ReplaceFileW`. Refuses reparse points along the path chain and directories at `dest`.
 pub fn atomic_write_file<F>(
     dest: &Path,
     write_content: F,
@@ -340,12 +406,45 @@ pub fn atomic_write_file<F>(
 where
     F: FnOnce(&mut File) -> Result<()>,
 {
+    if let Some(rp) = has_reparse_point_in_chain(dest)? {
+        return Err(format!(
+            "refusing to follow reparse point / symlink at {}",
+            rp.display()
+        ));
+    }
+
+    let dest_wide = to_wide(dest.as_os_str());
+    // SAFETY: `dest_wide` is NUL-terminated UTF-16.
+    let pre_attrs = unsafe { GetFileAttributesW(PCWSTR(dest_wide.as_ptr())) };
+    if pre_attrs != INVALID_FILE_ATTRIBUTES {
+        if (pre_attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+            return Err(format!(
+                "refusing to overwrite reparse point / symlink {}",
+                dest.display()
+            ));
+        }
+        if (pre_attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
+            return Err(format!(
+                "refusing to overwrite directory {} with file",
+                dest.display()
+            ));
+        }
+    }
+
     let parent = dest
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)
         .map_err(|e| format!("create parent dir {} failed: {e}", parent.display()))?;
+
+    // Re-check ancestor chain after `create_dir_all` in case a race introduced a junction.
+    if let Some(rp) = has_reparse_point_in_chain(dest)? {
+        return Err(format!(
+            "refusing to follow reparse point / symlink at {}",
+            rp.display()
+        ));
+    }
 
     // Create a unique temporary file in the same directory so ReplaceFileW / MoveFileExW stays on
     // the same volume and is atomic.
@@ -361,13 +460,26 @@ where
         .map_err(|e| format!("sync temp file failed: {e}"))?;
     drop(tmp_file);
 
-    // If destination already exists and is marked READONLY, temporarily clear READONLY so
-    // ReplaceFileW / MoveFileExW succeeds.
-    let dest_wide = to_wide(dest.as_os_str());
+    // Re-inspect destination immediately before replacement.
     let tmp_wide = to_wide(tmp_path.as_os_str());
     // SAFETY: `dest_wide` is NUL-terminated UTF-16.
     let dest_attrs = unsafe { GetFileAttributesW(PCWSTR(dest_wide.as_ptr())) };
     let dest_exists = dest_attrs != INVALID_FILE_ATTRIBUTES;
+    if dest_exists {
+        if (dest_attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+            return Err(format!(
+                "refusing to overwrite reparse point / symlink {}",
+                dest.display()
+            ));
+        }
+        if (dest_attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
+            return Err(format!(
+                "refusing to overwrite directory {} with file",
+                dest.display()
+            ));
+        }
+    }
+
     let cleared_readonly = dest_exists && (dest_attrs & FILE_ATTRIBUTE_READONLY.0) != 0;
     if cleared_readonly {
         // SAFETY: `dest_wide` is NUL-terminated UTF-16.
@@ -433,8 +545,22 @@ where
 
     guard.disarm();
 
-    // Apply requested timestamps and attributes onto the destination file.
-    apply_file_times_and_attrs(dest, created, modified, attributes)?;
+    // Never leak the staging temp file's `FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_TEMPORARY`
+    // when restoring without explicit attributes (e.g. deleted files, redo blobs, or fallback move).
+    let effective_attrs = match attributes {
+        Some(a) => Some(a),
+        None if dest_exists => {
+            let prev = (dest_attrs & RESTORABLE_ATTR_MASK) & !FILE_ATTRIBUTE_TEMPORARY.0;
+            Some(if prev == 0 {
+                FILE_ATTRIBUTE_NORMAL.0
+            } else {
+                prev
+            })
+        }
+        None => Some(FILE_ATTRIBUTE_NORMAL.0),
+    };
+
+    apply_file_times_and_attrs(dest, created, modified, effective_attrs)?;
     Ok(())
 }
 
@@ -466,18 +592,18 @@ fn create_unique_temp_file(dir: &Path) -> Result<(File, PathBuf)> {
 }
 
 /// Detect processes holding an open handle to `path` using Windows Restart Manager (`RmGetList`).
-/// Never terminates or signals any process.
+/// Never follows symlinks/junctions and never terminates or signals any process.
 pub fn find_holding_processes(path: &Path) -> Result<Vec<HoldingProcess>> {
-    if !path.exists() {
+    if has_reparse_point_in_chain(path)?.is_some() {
         return Ok(Vec::new());
     }
     let meta = query_file_meta(path)?;
-    if meta.is_none_or(|m| m.is_dir) {
-        // Restart Manager only inspects files, not directories.
+    if meta.is_none_or(|m| m.is_dir || m.is_reparse_point) {
+        // Restart Manager only inspects regular files, not directories or reparse points.
         return Ok(Vec::new());
     }
 
-    let abs_path = strip_verbatim_prefix(&std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
+    let abs_path = absolute_no_follow(path);
     let wide_path = to_wide(abs_path.as_os_str());
 
     let mut session_handle: u32 = 0;
@@ -524,6 +650,7 @@ pub fn find_holding_processes(path: &Path) -> Result<Vec<HoldingProcess>> {
 
     let mut procs = Vec::new();
     if first == ERROR_MORE_DATA && needed > 0 {
+        let mut completed = false;
         // Retry in a bounded loop in case more handles open between calls.
         for _ in 0..4 {
             let mut buf = vec![RM_PROCESS_INFO::default(); needed as usize];
@@ -557,7 +684,15 @@ pub fn find_holding_processes(path: &Path) -> Result<Vec<HoldingProcess>> {
                     service_short_name: if svc.is_empty() { None } else { Some(svc) },
                 });
             }
+            completed = true;
             break;
+        }
+        if !completed {
+            procs.push(HoldingProcess {
+                pid: 0,
+                app_name: "unknown process (Restart Manager list kept growing)".to_string(),
+                service_short_name: None,
+            });
         }
     } else if first != ERROR_SUCCESS && first != ERROR_ACCESS_DENIED {
         return Err(format!("RmGetList failed with error {}", first.0));
@@ -577,7 +712,8 @@ pub fn find_holding_processes(path: &Path) -> Result<Vec<HoldingProcess>> {
 }
 
 fn is_sharing_violation(wide_path: &[u16]) -> bool {
-    // SAFETY: `wide_path` is NUL-terminated UTF-16. Handle is closed immediately on success.
+    // SAFETY: `wide_path` is NUL-terminated UTF-16. `FILE_FLAG_OPEN_REPARSE_POINT` prevents
+    // following symlinks; handle is closed immediately on success.
     let res = unsafe {
         CreateFileW(
             PCWSTR(wide_path.as_ptr()),
@@ -585,7 +721,7 @@ fn is_sharing_violation(wide_path: &[u16]) -> bool {
             FILE_SHARE_MODE(0),
             None,
             OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
             None,
         )
     };
@@ -616,13 +752,25 @@ pub fn format_holding_processes(procs: &[HoldingProcess]) -> String {
 }
 
 /// Send a file or directory to the Windows Recycle Bin using `IFileOperation` with
-/// `FOFX_RECYCLEONDELETE`. Never permanently deletes on failure.
+/// `FOFX_RECYCLEONDELETE`. Never follows symlinks/junctions and never permanently deletes on failure.
 pub fn recycle_path(path: &Path) -> Result<()> {
-    if !path.exists() {
-        return Ok(());
+    if let Some(rp) = has_reparse_point_in_chain(path)? {
+        return Err(format!(
+            "refusing to recycle reparse point / symlink at {}",
+            rp.display()
+        ));
     }
-    let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let shell_path = strip_verbatim_prefix(&abs);
+    let Some(meta) = query_file_meta(path)? else {
+        return Ok(());
+    };
+    if meta.is_reparse_point {
+        return Err(format!(
+            "refusing to recycle reparse point / symlink {}",
+            path.display()
+        ));
+    }
+
+    let shell_path = absolute_no_follow(path);
 
     // Try on the current thread first; if COM is already initialized in MTA mode on this thread,
     // run `IFileOperation` on a dedicated STA thread (required by Shell COM objects).
@@ -720,7 +868,7 @@ fn recycle_on_current_thread(path: &Path) -> std::result::Result<(), RecycleErr>
         )));
     }
 
-    if path.exists() {
+    if query_file_meta(path).ok().flatten().is_some() {
         return Err(RecycleErr::Other(format!(
             "file still exists after recycle attempt: {}",
             path.display()

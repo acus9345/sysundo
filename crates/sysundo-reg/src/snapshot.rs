@@ -1,10 +1,21 @@
 //! Seam for reading registry key values from Tier B snapshot hives via the elevated broker.
 
-use std::fs::OpenOptions;
+use std::fs::File;
 use std::io::{Read, Write};
+use std::os::windows::io::FromRawHandle;
 use sysundo_core::model::{Hive, RegData};
 use sysundo_core::protocol::{MAX_MESSAGE_BYTES, PIPE_NAME, Request, Response};
 use sysundo_core::traits::Result;
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_MODE, OPEN_EXISTING,
+};
+use windows::core::PCWSTR;
+
+/// Least-privilege client access mask for `\\.\pipe\sysundo-broker`:
+/// `FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE`
+/// (`0x0012019b`), intentionally omitting `FILE_CREATE_PIPE_INSTANCE` (`0x0004`) so unelevated
+/// clients match the broker pipe DACL.
+pub const CLIENT_PIPE_ACCESS: u32 = 0x0012_019b;
 
 /// Abstracts reading registry values from a Tier B VSS snapshot hive (implemented by the broker
 /// client or mocked in tests).
@@ -65,11 +76,7 @@ impl SnapshotRegReader for PipeSnapshotRegReader {
         if let Some(why) = sysundo_core::denylist::reg_denied(hive, key) {
             return Err(format!("denied: {why}"));
         }
-        let mut pipe = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&self.pipe_name)
-            .map_err(|e| format!("connect broker pipe {} failed: {e}", self.pipe_name))?;
+        let mut pipe = open_client_pipe(&self.pipe_name)?;
 
         let req = Request::ReadSnapshotKey {
             snapshot: snapshot.to_string(),
@@ -80,13 +87,47 @@ impl SnapshotRegReader for PipeSnapshotRegReader {
 
         match read_frame(&mut pipe)? {
             Response::Values(values) => Ok(Some(values)),
-            Response::Error(msg) if msg.to_lowercase().contains("not found") => Ok(None),
+            Response::Error(msg) if is_missing_key_error(&msg) => Ok(None),
             Response::Error(msg) => Err(format!("broker refused snapshot key read: {msg}")),
             other => Err(format!(
                 "unexpected broker response to ReadSnapshotKey: {other:?}"
             )),
         }
     }
+}
+
+/// Returns true when the broker's `Response::Error` indicates the requested key did not exist in
+/// the snapshot hive (as opposed to access denied, corrupt hive, or transport errors).
+pub(crate) fn is_missing_key_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("not found")
+        || lower.contains("win32 error 2")
+        || lower.contains("win32 error 3")
+        || lower.contains("os error 2")
+        || lower.contains("os error 3")
+}
+
+/// Open a named pipe using `CLIENT_PIPE_ACCESS` (`0x0012019b`), matching the broker's DACL
+/// without requesting `FILE_CREATE_PIPE_INSTANCE`.
+pub(crate) fn open_client_pipe(pipe_name: &str) -> Result<File> {
+    let wide: Vec<u16> = pipe_name.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: `wide` is NUL-terminated UTF-16. On success, `CreateFileW` returns a uniquely owned
+    // Win32 HANDLE which we immediately transfer to `std::fs::File::from_raw_handle`.
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            CLIENT_PIPE_ACCESS,
+            FILE_SHARE_MODE(0),
+            None,
+            OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            None,
+        )
+    }
+    .map_err(|e| format!("connect broker pipe {pipe_name} failed: {e}"))?;
+
+    // SAFETY: `handle` is a valid, uniquely owned Win32 file/pipe handle.
+    Ok(unsafe { File::from_raw_handle(handle.0) })
 }
 
 fn write_frame(w: &mut impl Write, req: &Request) -> Result<()> {

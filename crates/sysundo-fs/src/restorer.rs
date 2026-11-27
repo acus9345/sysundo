@@ -3,10 +3,12 @@
 use crate::manifest::{Manifest, ManifestEntry, capture_scope, diff_manifest, sha256_file};
 use crate::snapshot::{NoSnapshotReader, SnapshotFileMeta, SnapshotReader};
 use crate::win::{
-    apply_file_times_and_attrs, atomic_write_file, find_holding_processes,
-    format_holding_processes, normalize_path_key, query_file_meta, recycle_path, to_wide,
+    absolute_no_follow, apply_file_times_and_attrs, atomic_write_file, find_holding_processes,
+    format_holding_processes, has_reparse_point_in_chain, normalize_path_key, query_file_meta,
+    recycle_path, to_wide,
 };
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -66,7 +68,9 @@ impl<S: Store> ChangeSource for FsSource<S> {
 
     fn capture(&self, checkpoint: &mut Checkpoint) -> Result<()> {
         for scope in &self.scopes {
-            if denylist::path_denied(scope).is_some() {
+            if path_or_canonical_parent_denied(scope).is_some()
+                || has_reparse_point_in_chain(scope)?.is_some()
+            {
                 continue;
             }
             let manifest = capture_scope(scope, self.store.as_ref(), self.max_pre_image_bytes)?;
@@ -262,6 +266,9 @@ impl<S: Store> FsRestorer<S> {
         let Some(meta) = query_file_meta(path)? else {
             return Ok(Some(PreImage::Absent));
         };
+        if meta.is_reparse_point {
+            return Err("refusing to follow reparse point / symlink".to_string());
+        }
         if meta.is_dir {
             return Ok(None);
         }
@@ -359,8 +366,8 @@ impl<S: Store> Restorer for FsRestorer<S> {
             }
         };
 
-        // Denylist check on target path.
-        if let Some(why) = denylist::path_denied(target_path) {
+        // Denylist check on target path (including canonicalized ancestors + leaf).
+        if let Some(why) = path_or_canonical_parent_denied(target_path) {
             let reason = format!("denied: {why}");
             return Ok(PlanStep {
                 change: change.clone(),
@@ -373,7 +380,7 @@ impl<S: Store> Restorer for FsRestorer<S> {
 
         // Denylist check on rename source path as well.
         if let ChangeKind::Renamed { from } = &change.kind
-            && let Some(why) = denylist::path_denied(from)
+            && let Some(why) = path_or_canonical_parent_denied(from)
         {
             let reason = format!("denied: {why}");
             return Ok(PlanStep {
@@ -381,6 +388,20 @@ impl<S: Store> Restorer for FsRestorer<S> {
                 action: RestoreAction::Skip,
                 class: Class::None(reason.clone()),
                 now: Fingerprint::Unknown,
+                blocked: Some(reason),
+            });
+        }
+
+        // Refuse reparse points / symlinks / junctions anywhere along target or rename source.
+        if has_reparse_point_in_chain(target_path)?.is_some()
+            || matches!(&change.kind, ChangeKind::Renamed { from } if has_reparse_point_in_chain(from)?.is_some())
+        {
+            let reason = "refusing to follow reparse point / symlink".to_string();
+            return Ok(PlanStep {
+                change: change.clone(),
+                action: RestoreAction::Skip,
+                class: Class::None(reason.clone()),
+                now: Fingerprint::Value("reparse_point".to_string()),
                 blocked: Some(reason),
             });
         }
@@ -445,12 +466,18 @@ impl<S: Store> Restorer for FsRestorer<S> {
     fn fingerprint(&self, target: &Target) -> Result<Fingerprint> {
         match target {
             Target::File { path } => {
-                if denylist::path_denied(path).is_some() {
+                if path_or_canonical_parent_denied(path).is_some() {
                     return Ok(Fingerprint::Unknown);
+                }
+                if has_reparse_point_in_chain(path)?.is_some() {
+                    return Ok(Fingerprint::Value("reparse_point".to_string()));
                 }
                 let Some(meta) = query_file_meta(path)? else {
                     return Ok(Fingerprint::Absent);
                 };
+                if meta.is_reparse_point {
+                    return Ok(Fingerprint::Value("reparse_point".to_string()));
+                }
                 if meta.is_dir {
                     return Ok(Fingerprint::Value("dir".to_string()));
                 }
@@ -467,12 +494,18 @@ impl<S: Store> Restorer for FsRestorer<S> {
                 })
             }
             Target::Dir { path } => {
-                if denylist::path_denied(path).is_some() {
+                if path_or_canonical_parent_denied(path).is_some() {
                     return Ok(Fingerprint::Unknown);
+                }
+                if has_reparse_point_in_chain(path)?.is_some() {
+                    return Ok(Fingerprint::Value("reparse_point".to_string()));
                 }
                 let Some(meta) = query_file_meta(path)? else {
                     return Ok(Fingerprint::Absent);
                 };
+                if meta.is_reparse_point {
+                    return Ok(Fingerprint::Value("reparse_point".to_string()));
+                }
                 if meta.is_dir {
                     Ok(Fingerprint::Value(format!("dir:{}", meta.file_id)))
                 } else {
@@ -484,6 +517,29 @@ impl<S: Store> Restorer for FsRestorer<S> {
     }
 
     fn check_apply_block(&self, step: &PlanStep) -> Option<String> {
+        let target_path = match &step.change.target {
+            Target::File { path } | Target::Dir { path } => path,
+            _ => return None,
+        };
+
+        if let Some(why) = path_or_canonical_parent_denied(target_path) {
+            return Some(format!("denied: {why}"));
+        }
+        if let ChangeKind::Renamed { from } = &step.change.kind
+            && let Some(why) = path_or_canonical_parent_denied(from)
+        {
+            return Some(format!("denied: {why}"));
+        }
+
+        if has_reparse_point_in_chain(target_path).ok().flatten().is_some() {
+            return Some("refusing to follow reparse point / symlink".to_string());
+        }
+        if let ChangeKind::Renamed { from } = &step.change.kind
+            && has_reparse_point_in_chain(from).ok().flatten().is_some()
+        {
+            return Some("refusing to follow reparse point / symlink".to_string());
+        }
+
         if !matches!(
             step.action,
             RestoreAction::WriteFile { .. } | RestoreAction::Recycle
@@ -493,14 +549,20 @@ impl<S: Store> Restorer for FsRestorer<S> {
         let Target::File { path } = &step.change.target else {
             return None;
         };
-        if path.exists()
+        if query_file_meta(path)
+            .ok()
+            .flatten()
+            .is_some_and(|m| !m.is_dir && !m.is_reparse_point)
             && let Err(reason) = Self::check_in_use(path)
         {
             return Some(reason);
         }
         if let ChangeKind::Renamed { from } = &step.change.kind
-            && from.exists()
             && normalize_path_key(from) != normalize_path_key(path)
+            && query_file_meta(from)
+                .ok()
+                .flatten()
+                .is_some_and(|m| !m.is_dir && !m.is_reparse_point)
             && let Err(reason) = Self::check_in_use(from)
         {
             return Some(reason);
@@ -542,25 +604,46 @@ impl<S: Store> Restorer for FsRestorer<S> {
             };
         }
 
-        // Refuse to follow or overwrite reparse points / symlinks / junctions.
-        if let Ok(Some(meta)) = query_file_meta(target_path)
-            && meta.is_reparse_point
-        {
-            return StepReport {
-                target,
-                outcome: StepOutcome::Refused("refusing to follow reparse point / symlink".into()),
-                redo: None,
-            };
+        // Refuse to follow or overwrite reparse points / symlinks / junctions anywhere in the chain.
+        match has_reparse_point_in_chain(target_path) {
+            Ok(Some(_)) => {
+                return StepReport {
+                    target,
+                    outcome: StepOutcome::Refused(
+                        "refusing to follow reparse point / symlink".into(),
+                    ),
+                    redo: None,
+                };
+            }
+            Ok(None) => {}
+            Err(e) => {
+                return StepReport {
+                    target,
+                    outcome: StepOutcome::Failed(e),
+                    redo: None,
+                };
+            }
         }
-        if let ChangeKind::Renamed { from } = &step.change.kind
-            && let Ok(Some(meta)) = query_file_meta(from)
-            && meta.is_reparse_point
-        {
-            return StepReport {
-                target,
-                outcome: StepOutcome::Refused("refusing to follow reparse point / symlink".into()),
-                redo: None,
-            };
+        if let ChangeKind::Renamed { from } = &step.change.kind {
+            match has_reparse_point_in_chain(from) {
+                Ok(Some(_)) => {
+                    return StepReport {
+                        target,
+                        outcome: StepOutcome::Refused(
+                            "refusing to follow reparse point / symlink".into(),
+                        ),
+                        redo: None,
+                    };
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    return StepReport {
+                        target,
+                        outcome: StepOutcome::Failed(e),
+                        redo: None,
+                    };
+                }
+            }
         }
 
         match &step.action {
@@ -579,7 +662,7 @@ impl<S: Store> Restorer for FsRestorer<S> {
                     ChangeKind::Renamed { from } => (from.as_path(), Some(target_path.as_path())),
                     _ => (target_path.as_path(), None),
                 };
-                let existed = dir_to_create.exists();
+                let existed = query_file_meta(dir_to_create).ok().flatten().is_some();
                 if let Err(e) = std::fs::create_dir_all(dir_to_create) {
                     return StepReport {
                         target,
@@ -591,11 +674,20 @@ impl<S: Store> Restorer for FsRestorer<S> {
                     };
                 }
                 if let Some(new_dir) = recycle_new
-                    && new_dir.exists()
+                    && query_file_meta(new_dir).ok().flatten().is_some()
                     && normalize_path_key(new_dir) != normalize_path_key(dir_to_create)
                     && is_dir_empty(new_dir)
+                    && let Err(e) = recycle_path(new_dir)
                 {
-                    let _ = recycle_path(new_dir);
+                    return StepReport {
+                        target,
+                        outcome: StepOutcome::Failed(format!(
+                            "recreated {} but failed to recycle {}: {e}",
+                            dir_to_create.display(),
+                            new_dir.display()
+                        )),
+                        redo: if existed { None } else { Some(PreImage::Absent) },
+                    };
                 }
                 StepReport {
                     target,
@@ -605,7 +697,8 @@ impl<S: Store> Restorer for FsRestorer<S> {
             }
 
             RestoreAction::Recycle => {
-                if !target_path.exists() {
+                let exists = query_file_meta(target_path).ok().flatten().is_some();
+                if !exists {
                     return StepReport {
                         target,
                         outcome: StepOutcome::Done,
@@ -682,8 +775,40 @@ impl<S: Store> Restorer for FsRestorer<S> {
                     _ => (target_path.as_path(), None),
                 };
 
+                let dest_meta = match query_file_meta(dest) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        return StepReport {
+                            target,
+                            outcome: StepOutcome::Failed(e),
+                            redo: None,
+                        };
+                    }
+                };
+                if let Some(m) = dest_meta {
+                    if m.is_reparse_point {
+                        return StepReport {
+                            target,
+                            outcome: StepOutcome::Refused(
+                                "refusing to overwrite reparse point / symlink".into(),
+                            ),
+                            redo: None,
+                        };
+                    }
+                    if m.is_dir {
+                        return StepReport {
+                            target,
+                            outcome: StepOutcome::Refused(format!(
+                                "refusing to overwrite directory {} with file",
+                                dest.display()
+                            )),
+                            redo: None,
+                        };
+                    }
+                }
+
                 // Check in-use on destination and (for renames) the new path before mutating.
-                if dest.exists()
+                if dest_meta.is_some()
                     && let Err(reason) = Self::check_in_use(dest)
                 {
                     return StepReport {
@@ -692,9 +817,10 @@ impl<S: Store> Restorer for FsRestorer<S> {
                         redo: None,
                     };
                 }
-                if let Some(new_path) = recycle_after
-                    && new_path.exists()
-                    && normalize_path_key(new_path) != normalize_path_key(dest)
+                let recycle_exists = recycle_after
+                    .filter(|p| normalize_path_key(p) != normalize_path_key(dest))
+                    .and_then(|p| query_file_meta(p).ok().flatten().map(|_| p));
+                if let Some(new_path) = recycle_exists
                     && let Err(reason) = Self::check_in_use(new_path)
                 {
                     return StepReport {
@@ -705,7 +831,20 @@ impl<S: Store> Restorer for FsRestorer<S> {
                 }
 
                 // Save redo blob BEFORE overwriting anything.
-                let redo_source = recycle_after.filter(|p| p.exists()).unwrap_or(dest);
+                // When undoing a rename whose original `dest` (`old_path`) was recreated on disk
+                // (forced override), ALSO save `dest` to the blob store before overwriting it so
+                // nothing is silently destroyed.
+                if recycle_exists.is_some() && dest_meta.is_some()
+                    && let Err(reason) = self.save_redo_blob(dest)
+                {
+                    return StepReport {
+                        target,
+                        outcome: StepOutcome::Refused(reason),
+                        redo: None,
+                    };
+                }
+
+                let redo_source = recycle_exists.unwrap_or(dest);
                 let redo = match self.save_redo_blob(redo_source) {
                     Ok(r) => r,
                     Err(reason) => {
@@ -718,7 +857,7 @@ impl<S: Store> Restorer for FsRestorer<S> {
                 };
 
                 if let Err(e) = self.write_pre_image_to_path(dest, from) {
-                    let outcome = if e.contains("over ") && e.contains(" limit") {
+                    let outcome = if is_over_limit_error(&e) {
                         StepOutcome::Refused(e)
                     } else {
                         StepOutcome::Failed(e)
@@ -730,9 +869,7 @@ impl<S: Store> Restorer for FsRestorer<S> {
                     };
                 }
 
-                if let Some(new_path) = recycle_after
-                    && new_path.exists()
-                    && normalize_path_key(new_path) != normalize_path_key(dest)
+                if let Some(new_path) = recycle_exists
                     && let Err(e) = recycle_path(new_path)
                 {
                     return StepReport {
@@ -764,6 +901,13 @@ impl<S: Store> Restorer for FsRestorer<S> {
     }
 }
 
+fn is_over_limit_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    (lower.contains("over ") && (lower.contains(" mb") || lower.contains(" limit")))
+        || lower.contains("exceeded pre-image limit")
+        || lower.contains("exceeds") && lower.contains("cap")
+}
+
 fn is_dir_empty(path: &Path) -> bool {
     std::fs::read_dir(path)
         .map(|mut rd| rd.next().is_none())
@@ -779,27 +923,57 @@ fn format_limit(bytes: u64) -> String {
     }
 }
 
-/// Check `denylist::path_denied` on `path` itself AND on its nearest existing canonicalized
-/// ancestor (blocks junction/symlink parent escapes into denied directories).
-fn path_or_canonical_parent_denied(path: &Path) -> Option<&'static str> {
+/// Check `denylist::path_denied` on `path` itself, on its canonicalized leaf (if existing), AND
+/// on its nearest existing canonicalized ancestor with all remaining relative suffix segments
+/// re-joined (blocks junction/symlink parent escapes and 8.3 short-name bypasses).
+pub(crate) fn path_or_canonical_parent_denied(path: &Path) -> Option<&'static str> {
     if let Some(why) = denylist::path_denied(path) {
         return Some(why);
     }
-    let mut ancestor = path.parent();
-    while let Some(dir) = ancestor {
-        if dir.as_os_str().is_empty() {
+
+    let abs = absolute_no_follow(path);
+    if let Some(why) = denylist::path_denied(&abs) {
+        return Some(why);
+    }
+
+    // If the leaf itself exists, canonicalize it to catch 8.3 short names (e.g. `SING-B~1`) and
+    // symlinks targeting a denied path.
+    if query_file_meta(&abs).ok().flatten().is_some()
+        && let Ok(canon_leaf) = std::fs::canonicalize(&abs)
+        && let Some(why) = denylist::path_denied(&canon_leaf)
+    {
+        return Some(why);
+    }
+
+    // Walk upward collecting trailing suffix segments until we find the nearest existing ancestor;
+    // canonicalize that ancestor and re-join the remaining relative suffix before checking denylist.
+    let mut suffix: Vec<OsString> = Vec::new();
+    let mut cur = abs.as_path();
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            suffix.push(name.to_os_string());
+        }
+        if parent.as_os_str().is_empty() {
             break;
         }
-        if dir.exists() {
-            if let Ok(canon) = std::fs::canonicalize(dir)
-                && let Some(why) = denylist::path_denied(&canon)
-            {
-                return Some(why);
+        if query_file_meta(parent).ok().flatten().is_some() {
+            if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+                if let Some(why) = denylist::path_denied(&canon_parent) {
+                    return Some(why);
+                }
+                let mut rejoined = canon_parent;
+                for seg in suffix.iter().rev() {
+                    rejoined.push(seg);
+                }
+                if let Some(why) = denylist::path_denied(&rejoined) {
+                    return Some(why);
+                }
             }
             break;
         }
-        ancestor = dir.parent();
+        cur = parent;
     }
+
     None
 }
 

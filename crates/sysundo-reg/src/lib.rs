@@ -16,8 +16,11 @@ pub use export::{
     diff_snapshot_key, export_scopes, export_subtree, restore_reg_subtree,
 };
 pub use restorer::{RegRestorer, RegSource};
-pub use snapshot::{NoSnapshotRegReader, PipeSnapshotRegReader, SnapshotRegReader};
+pub use snapshot::{
+    CLIENT_PIPE_ACCESS, NoSnapshotRegReader, PipeSnapshotRegReader, SnapshotRegReader,
+};
 pub use win::{
     create_key, decode_reg_data, delete_key_tree, delete_single_value, encode_reg_data,
-    is_process_elevated, key_exists, read_key_contents, read_single_value, write_single_value,
+    is_process_elevated, key_exists, read_key_contents, read_single_value,
+    reject_reg_link_in_chain, write_single_value,
 };

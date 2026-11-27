@@ -17,8 +17,10 @@ pub use manifest::{
     diff_manifest, sha256_file,
 };
 pub use restorer::{FsRestorer, FsSource};
-pub use snapshot::{NoSnapshotReader, PipeSnapshotReader, SnapshotFileMeta, SnapshotReader};
+pub use snapshot::{
+    CLIENT_PIPE_ACCESS, NoSnapshotReader, PipeSnapshotReader, SnapshotFileMeta, SnapshotReader,
+};
 pub use win::{
     HoldingProcess, WinFileMeta, apply_file_times_and_attrs, atomic_write_file,
-    find_holding_processes, query_file_meta, recycle_path,
+    find_holding_processes, has_reparse_point_in_chain, query_file_meta, recycle_path,
 };
