@@ -13,6 +13,8 @@ pub mod hive;
 pub mod pipe;
 pub mod security;
 #[cfg(windows)]
+pub mod snap_backend;
+#[cfg(windows)]
 pub mod service;
 
 pub use backend::{BackendStatus, DiffArea, SnapshotBackend, StubSnapshotBackend};
@@ -21,6 +23,8 @@ pub use handler::{handle_request, BrokerState, CallerContext};
 pub use hive::{decode_reg_value, DEFAULT_HIVE_STAGING_DIR};
 #[cfg(windows)]
 pub use pipe::{BrokerClient, PipeServer, PipeServerConfig, SnapshotFileMeta};
+#[cfg(windows)]
+pub use snap_backend::{SnapBackend, UnavailableBackend, default_backend};
 pub use security::{
     build_admin_only_dir_sddl, build_pipe_dacl_sddl, is_valid_sid_string,
     resolve_snapshot_file_path, SessionPolicy,

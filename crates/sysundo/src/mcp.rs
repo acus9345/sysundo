@@ -529,7 +529,7 @@ mod tests {
 
         let dir = tempdir().unwrap();
         let store =
-            Arc::new(crate::local_store::LocalFsStore::open(dir.path().to_path_buf()).unwrap());
+            Arc::new(sysundo_core::store::FsStore::open(dir.path().to_path_buf()).unwrap());
         let mut ctx = test_context(
             dir.path(),
             vec![Box::new(ClipboardLayer::with_backend(
@@ -543,7 +543,7 @@ mod tests {
             Box::new(OfflineBroker),
         );
         ctx.store = store.clone();
-        ctx.local_store = Some(store);
+        ctx.fs_store = store;
 
         // 1. Checkpoint via MCP.
         let cp_resp = handle_rpc_message(

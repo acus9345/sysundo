@@ -147,7 +147,7 @@ pub fn install_hooks(
         let tmp = config_path.with_file_name(tmp_name);
         fs::write(&tmp, after_text.as_bytes())
             .map_err(|e| format!("failed to write temp config {}: {e}", tmp.display()))?;
-        if let Err(err) = crate::local_store::replace_file_atomic(&tmp, config_path) {
+        if let Err(err) = replace_file_atomic(&tmp, config_path) {
             let _ = fs::remove_file(&tmp);
             return Err(err);
         }
@@ -216,6 +216,35 @@ fn unified_line_diff(label: &str, before: &str, after: &str) -> String {
         j += 1;
     }
     out
+}
+
+/// `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)`: a failed write never deletes the old config.
+fn replace_file_atomic(src: &Path, dst: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+
+    let src_w: Vec<u16> = src.as_os_str().encode_wide().chain(Some(0)).collect();
+    let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(Some(0)).collect();
+
+    // SAFETY: both pointers are null-terminated UTF-16 paths valid for the call duration.
+    let ok = unsafe {
+        MoveFileExW(
+            src_w.as_ptr(),
+            dst_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        Err(format!(
+            "failed to atomically replace {}: {}",
+            dst.display(),
+            std::io::Error::last_os_error()
+        ))
+    } else {
+        Ok(())
+    }
 }
 
 #[cfg(test)]

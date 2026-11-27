@@ -4,8 +4,7 @@
 //! Privacy rule (spec §Acceptance criteria): NEVER include raw file contents, registry raw value
 //! payloads, or clipboard contents in preview tables, JSON plan views, logs, or MCP replies.
 
-use crate::local_planner::PlanBuildOutput;
-use crate::local_store::JournalRecord;
+use crate::planner::{JournalRecord, PlanBuildOutput};
 use serde::Serialize;
 use sysundo_core::model::{
     Attribution, ChangeKind, Checkpoint, Class, Hive, Plan, PlanStep, RestoreAction, StepOutcome,

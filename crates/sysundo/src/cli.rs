@@ -150,7 +150,7 @@ pub enum Commands {
     Mcp,
 }
 
-#[derive(Debug, Subcommand)]
+#[derive(Debug, Clone, Copy, Subcommand)]
 pub enum BrokerAction {
     /// Install the elevated broker service (requests UAC).
     Install,

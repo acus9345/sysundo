@@ -5,10 +5,10 @@ mod broker_client;
 mod cli;
 mod doctor;
 mod hooks;
-mod local_planner;
-mod local_store;
 mod mcp;
+mod planner;
 mod render;
+mod tiered;
 mod wiring;
 
 use clap::Parser;
@@ -33,6 +33,11 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<(), String> {
+    // The service runs as LocalSystem: handle broker lifecycle before opening a per-user store.
+    if let Commands::Broker { action } = &cli.command {
+        println!("{}", wiring::BrokerServiceOps::dispatch(&wiring::WindowsBrokerServiceOps, *action)?);
+        return Ok(());
+    }
     let store_dir = match cli.store {
         Some(dir) => dir,
         None => default_store_dir()?,
@@ -126,7 +131,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     } else {
                         print!(
                             "{}",
-                            render_plan_table(&local_planner::PlanBuildOutput {
+                            render_plan_table(&planner::PlanBuildOutput {
                                 plan: loaded,
                                 filtered_unattributed: 0,
                                 filtered_other: 0,
@@ -173,7 +178,7 @@ fn run(cli: Cli) -> Result<(), String> {
             } else {
                 print!(
                     "{}",
-                    render_plan_table(&local_planner::PlanBuildOutput {
+                    render_plan_table(&planner::PlanBuildOutput {
                         plan: redo_plan,
                         filtered_unattributed: 0,
                         filtered_other: 0,
@@ -388,7 +393,7 @@ mod tests {
     #[test]
     fn end_to_end_tier_a_checkpoint_preview_apply_drift_and_redo() {
         let dir = tempdir().unwrap();
-        let store = Arc::new(local_store::LocalFsStore::open(dir.path().to_path_buf()).unwrap());
+        let store = Arc::new(sysundo_core::store::FsStore::open(dir.path().to_path_buf()).unwrap());
         let wins = Arc::new(Mutex::new(vec![WindowRecord {
             image: "notepad.exe".into(),
             class: "Notepad".into(),
@@ -427,7 +432,7 @@ mod tests {
             Box::new(OfflineBroker),
         );
         ctx.store = store.clone();
-        ctx.local_store = Some(store);
+        ctx.fs_store = store;
 
         // 1. Checkpoint in Tier A.
         let cp = ctx

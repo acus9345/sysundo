@@ -8,12 +8,17 @@
 use crate::broker_client::{BrokerClient, NamedPipeBrokerClient};
 use crate::cli::{BrokerAction, TierArg};
 use crate::doctor::{DoctorReport, StatusReport, collect_doctor, collect_status};
-use crate::local_planner::{LocalPlanner, PlanBuildOutput, Planner};
-use crate::local_store::{JournalRecord, LocalFsStore, next_id, now_ms};
+use crate::planner::{CorePlanner, JournalRecord, PlanBuildOutput, Planner};
+use crate::tiered::TieredSource;
 #[cfg(test)]
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use sysundo_core::ids::{Clock, SystemClock, next_id};
+use sysundo_core::model::Kind;
+use sysundo_core::store::FsStore;
+use sysundo_fs::{FsRestorer, FsSource, PipeSnapshotReader, default_protected_scopes};
+use sysundo_reg::{PipeSnapshotRegReader, RegRestorer, RegSource};
 use sysundo_app::{
     ClipboardLayer, DeskcrewLogEntry, ProcessLayer, WindowLayer, current_parent_pid,
     deskcrew::{
@@ -31,20 +36,36 @@ pub trait BrokerServiceOps {
     fn dispatch(&self, action: BrokerAction) -> Result<String>;
 }
 
-/// Default stub until S3 (`sysundo-broker`) merges into `main`.
+/// The real `SysundoBroker` service lifecycle from `sysundo-broker`, with `sysundo-snap` as its
+/// snapshot backend. `install` relaunches elevated (UAC) when needed; `run` is what the service
+/// control manager starts.
+#[derive(Default, Debug, Clone, Copy)]
+pub struct WindowsBrokerServiceOps;
+
+impl BrokerServiceOps for WindowsBrokerServiceOps {
+    fn dispatch(&self, action: BrokerAction) -> Result<String> {
+        match action {
+            BrokerAction::Install => sysundo_broker::install()
+                .map(|()| format!("installed and started the {} service", sysundo_broker::SERVICE_NAME)),
+            BrokerAction::Uninstall => sysundo_broker::uninstall()
+                .map(|()| format!("stopped and removed the {} service", sysundo_broker::SERVICE_NAME)),
+            BrokerAction::Run => {
+                sysundo_broker::set_service_backend_factory(sysundo_broker::default_backend);
+                sysundo_broker::run().map(|()| "broker stopped".to_string())
+            }
+        }
+    }
+}
+
+/// Refuses every service action; used by tests so they can never install a service.
+#[cfg(test)]
 #[derive(Default, Debug, Clone, Copy)]
 pub struct StubBrokerServiceOps;
 
+#[cfg(test)]
 impl BrokerServiceOps for StubBrokerServiceOps {
-    fn dispatch(&self, action: BrokerAction) -> Result<String> {
-        let cmd = match action {
-            BrokerAction::Install => "install",
-            BrokerAction::Uninstall => "uninstall",
-            BrokerAction::Run => "run",
-        };
-        Err(format!(
-            "broker `{cmd}` is not wired in standalone S5 build; will connect to `sysundo-broker` on merge"
-        ))
+    fn dispatch(&self, _action: BrokerAction) -> Result<String> {
+        Err("broker service actions are disabled in tests".into())
     }
 }
 
@@ -70,51 +91,53 @@ pub fn default_store_dir() -> Result<PathBuf> {
 pub struct AppContext {
     pub store_dir: PathBuf,
     pub store: Arc<dyn Store>,
-    /// Optional local store handle for journal/size queries until S1 exposes those on `Store`.
-    pub local_store: Option<Arc<LocalFsStore>>,
+    /// Concrete store for journal and size queries that are not on the `Store` trait.
+    pub fs_store: Arc<FsStore>,
     pub sources: Vec<Box<dyn ChangeSource>>,
     pub restorers: Vec<Box<dyn Restorer>>,
     pub planner: Box<dyn Planner>,
-    pub broker: Box<dyn BrokerClient>,
+    pub broker: Arc<dyn BrokerClient>,
     pub broker_service: Box<dyn BrokerServiceOps>,
     pub tier_arg: TierArg,
     pub deskcrew_dir: Option<PathBuf>,
 }
 
 impl AppContext {
-    /// Wire the default Tier A (+ optional broker Tier B) runtime.
+    /// Wire the default runtime: S1 store + planner, S4 filesystem/registry layers (Tier A
+    /// locally, Tier B through the broker), S5 app-state layers, S3 broker client and service.
     pub fn open_default(store_dir: PathBuf, tier_arg: TierArg) -> Result<Self> {
-        // MERGE SEAM (S1): swap `LocalFsStore` -> `sysundo_core::store::FsStore`.
-        let local = Arc::new(LocalFsStore::open(store_dir.clone())?);
-        let store: Arc<dyn Store> = local.clone();
+        let fs_store = Arc::new(FsStore::open(store_dir.clone())?);
+        let store: Arc<dyn Store> = fs_store.clone();
+        let broker: Arc<dyn BrokerClient> = Arc::new(NamedPipeBrokerClient::default());
 
-        // MERGE SEAM (S4): push `sysundo_fs` and `sysundo_reg` ChangeSource/Restorer instances here.
+        let agent_cwds: Vec<PathBuf> = std::env::current_dir().into_iter().collect();
+        let fs_local = FsSource::new(fs_store.clone(), default_protected_scopes(&agent_cwds));
+        let reg_local = RegSource::hkcu(fs_store.clone());
+
         let sources: Vec<Box<dyn ChangeSource>> = vec![
+            Box::new(TieredSource::new(Kind::Fs, Box::new(fs_local), broker.clone())),
+            Box::new(TieredSource::new(Kind::Reg, Box::new(reg_local), broker.clone())),
             Box::new(WindowLayer::new(store.clone())),
             Box::new(ClipboardLayer::new(store.clone())),
             Box::new(ProcessLayer::new(store.clone())),
         ];
         let restorers: Vec<Box<dyn Restorer>> = vec![
+            Box::new(FsRestorer::new(fs_store.clone()).with_snapshot_reader(Arc::new(PipeSnapshotReader::default()))),
+            Box::new(RegRestorer::new(fs_store.clone()).with_snapshot_reader(Arc::new(PipeSnapshotRegReader::default()))),
             Box::new(WindowLayer::new(store.clone())),
             Box::new(ClipboardLayer::new(store.clone())),
             Box::new(ProcessLayer::new(store.clone())),
         ];
 
-        // MERGE SEAM (S1): swap `LocalPlanner` -> `sysundo_core::plan` adapter.
-        let planner: Box<dyn Planner> = Box::new(LocalPlanner);
-        let broker: Box<dyn BrokerClient> = Box::new(NamedPipeBrokerClient::default());
-        // MERGE SEAM (S3): swap `StubBrokerServiceOps` -> `sysundo_broker` service ops.
-        let broker_service: Box<dyn BrokerServiceOps> = Box::new(StubBrokerServiceOps);
-
         Ok(Self {
             store_dir,
             store,
-            local_store: Some(local),
+            fs_store,
             sources,
             restorers,
-            planner,
+            planner: Box::new(CorePlanner),
             broker,
-            broker_service,
+            broker_service: Box::new(WindowsBrokerServiceOps),
             tier_arg,
             deskcrew_dir: default_deskcrew_dir(),
         })
@@ -196,7 +219,7 @@ impl AppContext {
             Checkpoint {
                 id: next_id(),
                 name: opts.name,
-                at_ms: now_ms(),
+                at_ms: SystemClock.now_ms(),
                 tier: Tier::A,
                 actors,
                 marks: Vec::new(),
@@ -285,17 +308,11 @@ impl AppContext {
     }
 
     pub fn journal_records(&self) -> Result<Vec<JournalRecord>> {
-        match &self.local_store {
-            Some(local) => local.journal_records(),
-            None => Ok(Vec::new()),
-        }
+        Ok(JournalRecord::from_entries(self.fs_store.journal_entries()?))
     }
 
     pub fn store_size_bytes(&self) -> u64 {
-        self.local_store
-            .as_ref()
-            .map(|l| l.total_size_bytes())
-            .unwrap_or(0)
+        self.fs_store.total_size().unwrap_or(0)
     }
 
     pub fn status(&self) -> Result<StatusReport> {
@@ -326,7 +343,7 @@ impl AppContext {
     }
 }
 
-/// Convenience helper for tests: build an `AppContext` backed by a temp `LocalFsStore` and
+/// Convenience helper for tests: build an `AppContext` backed by a temp `FsStore` and
 /// custom `ChangeSource`/`Restorer`/`BrokerClient` implementations.
 #[cfg(test)]
 pub fn test_context(
@@ -335,16 +352,16 @@ pub fn test_context(
     restorers: Vec<Box<dyn Restorer>>,
     broker: Box<dyn BrokerClient>,
 ) -> AppContext {
-    let local = Arc::new(LocalFsStore::open(store_dir.to_path_buf()).unwrap());
-    let store: Arc<dyn Store> = local.clone();
+    let fs_store = Arc::new(FsStore::open(store_dir.to_path_buf()).unwrap());
+    let store: Arc<dyn Store> = fs_store.clone();
     AppContext {
         store_dir: store_dir.to_path_buf(),
         store,
-        local_store: Some(local),
+        fs_store,
         sources,
         restorers,
-        planner: Box::new(LocalPlanner),
-        broker,
+        planner: Box::new(CorePlanner),
+        broker: Arc::from(broker),
         broker_service: Box::new(StubBrokerServiceOps),
         tier_arg: TierArg::Auto,
         deskcrew_dir: None,

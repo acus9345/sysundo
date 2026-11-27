@@ -14,6 +14,7 @@ serde.workspace = true
 serde_json.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+sysundo-snap.workspace = true
 windows-service = "0.8"
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
