@@ -1,19 +1,21 @@
 //! Tier A filesystem manifests, baseline capture, and diffing for protected scopes.
 
 use crate::win::{
-    WinFileMeta, filetime_to_unix_ms, normalize_path_key, now_unix_ms, query_file_meta,
-    strip_verbatim_prefix,
+    WinFileMeta, absolute_no_follow, filetime_to_unix_ms, has_reparse_point_in_chain,
+    normalize_path_key, now_unix_ms, query_file_meta, strip_verbatim_prefix,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
-use std::fs::File;
+use std::fs::OpenOptions;
 use std::io::Read;
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use sysundo_core::denylist;
 use sysundo_core::model::{Attribution, BlobHash, Change, ChangeKind, Target};
 use sysundo_core::retention::MAX_PRE_IMAGE_BYTES;
 use sysundo_core::traits::{Result, Store};
+use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
 
 /// Directory names always skipped during Tier A scope walks (case-insensitive).
 pub const SKIP_DIR_NAMES: &[&str] = &["node_modules", "target", "dist", ".venv"];
@@ -90,10 +92,16 @@ pub fn default_protected_scopes(agent_cwds: &[PathBuf]) -> Vec<PathBuf> {
     let mut seen = HashMap::<String, ()>::new();
     let mut out = Vec::new();
     for p in raw {
-        if !p.exists() || denylist::path_denied(&p).is_some() {
+        if denylist::path_denied(&p).is_some()
+            || has_reparse_point_in_chain(&p).unwrap_or(Some(p.clone())).is_some()
+            || query_file_meta(&p).ok().flatten().is_none()
+        {
             continue;
         }
         let canonical = canonical_clean(&p);
+        if denylist::path_denied(&canonical).is_some() {
+            continue;
+        }
         let key = normalize_path_key(&canonical);
         if seen.insert(key, ()).is_none() {
             out.push(canonical);
@@ -114,9 +122,21 @@ pub fn is_skipped_dir_name(name: &str) -> bool {
 }
 
 /// Stream a file through SHA-256 and return lowercase hex digest.
+/// Uses `FILE_FLAG_OPEN_REPARSE_POINT` and refuses reparse points/symlinks.
 pub fn sha256_file(path: &Path) -> Result<BlobHash> {
-    let mut file =
-        File::open(path).map_err(|e| format!("open {} for hashing failed: {e}", path.display()))?;
+    if let Some(meta) = query_file_meta(path)?
+        && meta.is_reparse_point
+    {
+        return Err(format!(
+            "refusing to hash reparse point / symlink {}",
+            path.display()
+        ));
+    }
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)
+        .map_err(|e| format!("open {} for hashing failed: {e}", path.display()))?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
@@ -141,12 +161,24 @@ pub fn hex_lower(bytes: &[u8]) -> String {
 }
 
 /// Capture a Tier A baseline manifest for `root`, storing content blobs ≤ `max_pre_image_bytes`
-/// into `store`. Denied paths and excluded build directories are skipped without reading.
+/// into `store`. Denied paths, reparse points/symlinks, and excluded build directories are skipped
+/// without following or reading them.
 pub fn capture_scope(root: &Path, store: &dyn Store, max_pre_image_bytes: u64) -> Result<Manifest> {
-    let clean_root = canonical_clean(root);
+    let abs_root = absolute_no_follow(root);
     let captured_ms = now_unix_ms();
     let mut entries = Vec::new();
 
+    if denylist::path_denied(&abs_root).is_some()
+        || has_reparse_point_in_chain(&abs_root)?.is_some()
+    {
+        return Ok(Manifest {
+            root: abs_root,
+            captured_ms,
+            entries,
+        });
+    }
+
+    let clean_root = canonical_clean(&abs_root);
     if denylist::path_denied(&clean_root).is_some() {
         return Ok(Manifest {
             root: clean_root,
@@ -285,8 +317,15 @@ fn capture_file_entry(
 
 /// Fast metadata-only scan of `root` for diffing against a baseline manifest.
 fn scan_metadata(root: &Path) -> Result<Vec<ManifestEntry>> {
-    let clean_root = canonical_clean(root);
+    let abs_root = absolute_no_follow(root);
     let mut entries = Vec::new();
+    if denylist::path_denied(&abs_root).is_some()
+        || has_reparse_point_in_chain(&abs_root)?.is_some()
+    {
+        return Ok(entries);
+    }
+
+    let clean_root = canonical_clean(&abs_root);
     if denylist::path_denied(&clean_root).is_some() {
         return Ok(entries);
     }

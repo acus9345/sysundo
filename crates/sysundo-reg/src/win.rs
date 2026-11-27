@@ -1,8 +1,9 @@
-//! Win32 Registry API wrappers, `RegData` encoding/decoding for all value types, and elevation
-//! detection.
+//! Win32 Registry API wrappers, `RegData` encoding/decoding for all value types, `REG_LINK`
+//! symlink protection, and elevation detection.
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
+use sysundo_core::denylist;
 use sysundo_core::model::{Hive, RegData};
 use sysundo_core::traits::Result;
 use windows::Win32::Foundation::{
@@ -12,10 +13,10 @@ use windows::Win32::Foundation::{
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_READ, KEY_SET_VALUE,
-    KEY_WRITE, REG_BINARY, REG_DWORD, REG_EXPAND_SZ, REG_MULTI_SZ, REG_OPEN_CREATE_OPTIONS,
-    REG_OPTION_NON_VOLATILE, REG_QWORD, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW,
-    RegDeleteTreeW, RegDeleteValueW, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW, RegQueryInfoKeyW,
-    RegQueryValueExW, RegSetValueExW,
+    KEY_WRITE, REG_BINARY, REG_DWORD, REG_EXPAND_SZ, REG_LINK, REG_MULTI_SZ,
+    REG_OPEN_CREATE_OPTIONS, REG_OPTION_NON_VOLATILE, REG_OPTION_OPEN_LINK, REG_QWORD, REG_SZ,
+    REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegEnumKeyExW,
+    RegEnumValueW, RegOpenKeyExW, RegQueryInfoKeyW, RegQueryValueExW, RegSetValueExW,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::core::{PCWSTR, PWSTR};
@@ -48,14 +49,18 @@ pub fn to_wide_str(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// Normalize a registry subkey path: use `\` separators, strip leading/trailing `\`.
+/// Normalize a registry subkey path: use `\` separators, collapse repeated `\`, strip leading/trailing `\`.
 pub fn normalize_key_path(key: &str) -> String {
-    key.replace('/', "\\").trim_matches('\\').to_string()
+    key.replace('/', "\\")
+        .split('\\')
+        .filter(|seg| !seg.is_empty())
+        .collect::<Vec<_>>()
+        .join("\\")
 }
 
 /// Case-insensitive canonical key identifier for maps and comparisons.
 pub fn key_lookup_id(key: &str) -> String {
-    normalize_key_path(key).to_lowercase()
+    denylist::normalize_reg_key(key)
 }
 
 /// Map `sysundo_core::model::Hive` + relative `key` to Win32 root `HKEY` and full subkey path.
@@ -78,6 +83,69 @@ pub fn resolve_hive_key(hive: Hive, key: &str) -> (HKEY, String) {
             }
         }
     }
+}
+
+/// Check whether an open key handle (opened with `REG_OPTION_OPEN_LINK`) is a registry symbolic
+/// link (`REG_LINK` value named `SymbolicLinkValue`).
+fn is_reg_link_handle(hkey: HKEY) -> bool {
+    let wide = to_wide_str("SymbolicLinkValue");
+    let mut kind = REG_VALUE_TYPE(0);
+    // SAFETY: `hkey` is open with at least `KEY_QUERY_VALUE` and `wide` is NUL-terminated UTF-16.
+    let err = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(wide.as_ptr()),
+            None,
+            Some(&mut kind),
+            None,
+            None,
+        )
+    };
+    (err == ERROR_SUCCESS || err == ERROR_MORE_DATA) && kind == REG_LINK
+}
+
+/// Walk every existing prefix of `(hive, key)` using `REG_OPTION_OPEN_LINK` and refuse if any
+/// ancestor or leaf is a registry symbolic link (`REG_LINK`).
+pub fn reject_reg_link_in_chain(hive: Hive, key: &str) -> Result<()> {
+    let (root, full_subkey) = resolve_hive_key(hive, key);
+    if full_subkey.is_empty() {
+        return Ok(());
+    }
+
+    let mut prefix = String::new();
+    for seg in full_subkey.split('\\').filter(|s| !s.is_empty()) {
+        if !prefix.is_empty() {
+            prefix.push('\\');
+        }
+        prefix.push_str(seg);
+
+        let wide = to_wide_str(&prefix);
+        let mut handle = HKEY::default();
+        // SAFETY: `wide` is NUL-terminated UTF-16; `REG_OPTION_OPEN_LINK` opens any symlink itself.
+        let err = unsafe {
+            RegOpenKeyExW(
+                root,
+                PCWSTR(wide.as_ptr()),
+                Some(REG_OPTION_OPEN_LINK.0),
+                KEY_QUERY_VALUE,
+                &mut handle,
+            )
+        };
+        if err == ERROR_SUCCESS {
+            let owned = OwnedHKey(handle);
+            if is_reg_link_handle(owned.0) {
+                return Err(format!(
+                    "refusing to follow registry symbolic link (REG_LINK) at {hive:?}\\{prefix}"
+                ));
+            }
+        } else if err == ERROR_FILE_NOT_FOUND {
+            break;
+        }
+        // `ERROR_ACCESS_DENIED` on an ancestor segment is tolerated while walking down to a
+        // user-accessible child; actual target operations will still enforce access.
+    }
+
+    Ok(())
 }
 
 /// Check whether the current process token is elevated (Administrator).
@@ -108,9 +176,9 @@ pub fn is_process_elevated() -> bool {
 /// Decode raw Windows registry value bytes and type into `RegData`.
 pub fn decode_reg_data(kind: u32, bytes: &[u8]) -> RegData {
     match REG_VALUE_TYPE(kind) {
-        REG_SZ => RegData::Sz(decode_utf16_sz(bytes)),
-        REG_EXPAND_SZ => RegData::ExpandSz(decode_utf16_sz(bytes)),
-        REG_MULTI_SZ => RegData::MultiSz(decode_utf16_multi_sz(bytes)),
+        REG_SZ if bytes.len() % 2 == 0 => RegData::Sz(decode_utf16_sz(bytes)),
+        REG_EXPAND_SZ if bytes.len() % 2 == 0 => RegData::ExpandSz(decode_utf16_sz(bytes)),
+        REG_MULTI_SZ if bytes.len() % 2 == 0 => RegData::MultiSz(decode_utf16_multi_sz(bytes)),
         REG_DWORD if bytes.len() == 4 => {
             RegData::Dword(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
         }
@@ -195,28 +263,46 @@ fn encode_utf16_multi_sz(list: &[String]) -> Vec<u8> {
     out
 }
 
-/// Open an existing registry key for read-only access. Returns `Ok(None)` if not found or access
-/// denied during enumeration (`allow_access_denied`).
+/// Open an existing registry key for read-only access without following `REG_LINK` symlinks.
+/// Returns `Ok(None)` if not found (or if access denied / `REG_LINK` during best-effort walk).
 fn open_key_read(
     hive: Hive,
     key: &str,
     allow_access_denied: bool,
 ) -> Result<Option<OwnedHKey>> {
+    if !allow_access_denied {
+        reject_reg_link_in_chain(hive, key)?;
+    }
+
     let (root, subkey) = resolve_hive_key(hive, key);
     let wide = to_wide_str(&subkey);
+    let options = if subkey.is_empty() {
+        Some(0)
+    } else {
+        Some(REG_OPTION_OPEN_LINK.0)
+    };
     let mut handle = HKEY::default();
     // SAFETY: `wide` is NUL-terminated UTF-16 and `handle` is a valid out pointer.
     let err = unsafe {
         RegOpenKeyExW(
             root,
             PCWSTR(wide.as_ptr()),
-            Some(0),
+            options,
             KEY_READ,
             &mut handle,
         )
     };
     if err == ERROR_SUCCESS {
-        Ok(Some(OwnedHKey(handle)))
+        let owned = OwnedHKey(handle);
+        if !subkey.is_empty() && is_reg_link_handle(owned.0) {
+            if allow_access_denied {
+                return Ok(None);
+            }
+            return Err(format!(
+                "refusing to follow registry symbolic link (REG_LINK) at {hive:?}\\{subkey}"
+            ));
+        }
+        Ok(Some(owned))
     } else if err == ERROR_FILE_NOT_FOUND || (allow_access_denied && err == ERROR_ACCESS_DENIED) {
         Ok(None)
     } else {
@@ -230,13 +316,14 @@ fn open_key_read(
 /// Values and immediate subkey names read from a single registry key.
 pub type KeyContents = (BTreeMap<String, RegData>, Vec<String>);
 
-/// Check whether a registry key currently exists.
+/// Check whether a registry key currently exists (refusing `REG_LINK` symlinks).
 pub fn key_exists(hive: Hive, key: &str) -> Result<bool> {
     Ok(open_key_read(hive, key, false)?.is_some())
 }
 
 /// Read all values and immediate subkey names of `(hive, key)`.
-/// Returns `Ok(None)` if the key does not exist (or if `allow_access_denied` and access is denied).
+/// Returns `Ok(None)` if the key does not exist (or if `allow_access_denied` and access is denied
+/// or the key is a `REG_LINK` symlink).
 pub fn read_key_contents(
     hive: Hive,
     key: &str,
@@ -402,26 +489,25 @@ pub fn read_single_value(hive: Hive, key: &str, name: &str) -> Result<Option<Reg
         ));
     }
 
-    let mut buf = vec![0u8; data_len as usize];
+    // Always allocate at least 1 byte if initial size is 0? Passing a non-null buffer of size 1
+    // ensures Windows returns `ERROR_MORE_DATA` (not `ERROR_SUCCESS` without copying) if the value
+    // grows concurrently between the size query and the data read.
+    let mut buf = vec![0u8; (data_len as usize).max(1)];
     for _ in 0..4 {
         let mut len = buf.len() as u32;
-        // SAFETY: `buf` has capacity `len`.
+        // SAFETY: `buf` is non-empty and has capacity `len`.
         let err = unsafe {
             RegQueryValueExW(
                 hkey.0,
                 PCWSTR(wide_name.as_ptr()),
                 None,
                 Some(&mut kind),
-                if buf.is_empty() {
-                    None
-                } else {
-                    Some(buf.as_mut_ptr())
-                },
+                Some(buf.as_mut_ptr()),
                 Some(&mut len),
             )
         };
         if err == ERROR_MORE_DATA {
-            buf.resize(len as usize, 0);
+            buf.resize((len as usize).max(buf.len().saturating_mul(2)), 0);
             continue;
         }
         if err == ERROR_FILE_NOT_FOUND {
@@ -442,8 +528,9 @@ pub fn read_single_value(hive: Hive, key: &str, name: &str) -> Result<Option<Reg
     ))
 }
 
-/// Create `(hive, key)` if missing and write `(name, data)`.
+/// Create `(hive, key)` if missing and write `(name, data)`. Refuses `REG_LINK` symlinks.
 pub fn write_single_value(hive: Hive, key: &str, name: &str, data: &RegData) -> Result<()> {
+    reject_reg_link_in_chain(hive, key)?;
     let (root, subkey) = resolve_hive_key(hive, key);
     let wide_subkey = to_wide_str(&subkey);
     let mut handle = HKEY::default();
@@ -482,8 +569,9 @@ pub fn write_single_value(hive: Hive, key: &str, name: &str, data: &RegData) -> 
     Ok(())
 }
 
-/// Ensure `(hive, key)` exists (even without values).
+/// Ensure `(hive, key)` exists (even without values). Refuses `REG_LINK` symlinks.
 pub fn create_key(hive: Hive, key: &str) -> Result<()> {
+    reject_reg_link_in_chain(hive, key)?;
     let (root, subkey) = resolve_hive_key(hive, key);
     let wide_subkey = to_wide_str(&subkey);
     let mut handle = HKEY::default();
@@ -512,18 +600,24 @@ pub fn create_key(hive: Hive, key: &str) -> Result<()> {
 }
 
 /// Delete a single value from `(hive, key)`. Returns `Ok(false)` if the key or value was already
-/// absent.
+/// absent. Refuses `REG_LINK` symlinks.
 pub fn delete_single_value(hive: Hive, key: &str, name: &str) -> Result<bool> {
+    reject_reg_link_in_chain(hive, key)?;
     let (root, subkey) = resolve_hive_key(hive, key);
     let wide_subkey = to_wide_str(&subkey);
+    let options = if subkey.is_empty() {
+        Some(0)
+    } else {
+        Some(REG_OPTION_OPEN_LINK.0)
+    };
     let mut handle = HKEY::default();
     // SAFETY: `wide_subkey` is NUL-terminated UTF-16.
     let err = unsafe {
         RegOpenKeyExW(
             root,
             PCWSTR(wide_subkey.as_ptr()),
-            Some(0),
-            KEY_SET_VALUE,
+            options,
+            KEY_SET_VALUE | KEY_QUERY_VALUE,
             &mut handle,
         )
     };
@@ -537,6 +631,11 @@ pub fn delete_single_value(hive: Hive, key: &str, name: &str) -> Result<bool> {
         ));
     }
     let owned = OwnedHKey(handle);
+    if !subkey.is_empty() && is_reg_link_handle(owned.0) {
+        return Err(format!(
+            "refusing to follow registry symbolic link (REG_LINK) at {hive:?}\\{subkey}"
+        ));
+    }
 
     let wide_name = to_wide_str(name);
     // SAFETY: `owned.0` is open with `KEY_SET_VALUE` and `wide_name` is NUL-terminated UTF-16.
@@ -554,12 +653,21 @@ pub fn delete_single_value(hive: Hive, key: &str, name: &str) -> Result<bool> {
 }
 
 /// Recursively delete `(hive, key)` and all its subkeys/values using `RegDeleteTreeW`.
-/// Refuses to delete a hive root (`key` empty). Returns `Ok(false)` if already absent.
+/// Refuses to delete a hive root (`key` empty), denied keys, ancestors of denied keys, or
+/// `REG_LINK` symlinks. Returns `Ok(false)` if already absent.
 pub fn delete_key_tree(hive: Hive, key: &str) -> Result<bool> {
     let clean = normalize_key_path(key);
     if clean.is_empty() {
         return Err(format!("refusing to delete hive root {hive:?}"));
     }
+    if let Some(why) = denylist::reg_denied(hive, &clean) {
+        return Err(format!("denied: {why}"));
+    }
+    if let Some(why) = denylist::reg_has_denied_descendant(hive, &clean) {
+        return Err(format!("denied: subtree contains {why}"));
+    }
+    reject_reg_link_in_chain(hive, &clean)?;
+
     let (root, subkey) = resolve_hive_key(hive, &clean);
     let wide_subkey = to_wide_str(&subkey);
 
@@ -585,7 +693,7 @@ pub fn is_key_empty(hive: Hive, key: &str) -> Result<bool> {
     };
     let mut subkeys: u32 = 0;
     let mut values: u32 = 0;
-    // SAFETY: `hkey.0` is open with `KEY_READ` (includes `KEY_QUERY_VALUE | KEY_ENUMERATE_SUB_KEYS`).
+    // SAFETY: `hkey.0` is open with `KEY_READ`.
     let err = unsafe {
         RegQueryInfoKeyW(
             hkey.0,

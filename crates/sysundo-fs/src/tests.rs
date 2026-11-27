@@ -581,3 +581,435 @@ fn directory_round_trip_and_non_empty_recycle_refusal() {
     );
     assert!(non_empty_new.join("user_file.txt").exists());
 }
+
+#[test]
+fn restore_without_explicit_attrs_clears_hidden_and_temporary() {
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_TEMPORARY;
+
+    let dir = TempDir::new().unwrap();
+    let dest = dir.path().join("restored_no_attrs.txt");
+
+    // Simulate restoring a deleted file or redo blob with no `FileMetaHint` (`attributes: None`).
+    atomic_write_file(
+        &dest,
+        |f| f.write_all(b"plain user content").map_err(|e| e.to_string()),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+
+    let meta = query_file_meta(&dest).unwrap().unwrap();
+    assert_eq!(
+        meta.attributes & FILE_ATTRIBUTE_HIDDEN.0,
+        0,
+        "restored file must not inherit staging HIDDEN bit (attrs={:#x})",
+        meta.attributes
+    );
+    assert_eq!(
+        meta.attributes & FILE_ATTRIBUTE_TEMPORARY.0,
+        0,
+        "restored file must not inherit staging TEMPORARY bit (attrs={:#x})",
+        meta.attributes
+    );
+    assert_eq!(fs::read(&dest).unwrap(), b"plain user content");
+}
+
+#[test]
+fn atomic_write_refuses_overwriting_directory() {
+    let dir = TempDir::new().unwrap();
+    let subdir = dir.path().join("existing_dir");
+    fs::create_dir(&subdir).unwrap();
+
+    let err = atomic_write_file(
+        &subdir,
+        |f| f.write_all(b"nope").map_err(|e| e.to_string()),
+        None,
+        None,
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("directory"),
+        "expected directory refusal error, got: {err}"
+    );
+    assert!(subdir.is_dir());
+}
+
+#[test]
+fn rename_undo_and_swapped_redo_recycles_old_path_and_preserves_clobbered_dest() {
+    use sysundo_core::ids::SystemClock;
+    use sysundo_core::plan::{apply_plan, build_plan, build_redo_plan};
+
+    let dir = TempDir::new().unwrap();
+    let old_name = dir.path().join("orig.txt");
+    let new_name = dir.path().join("moved.txt");
+    fs::write(&old_name, b"before-rename").unwrap();
+
+    let store = Arc::new(MemStore::default());
+    let src = FsSource::new(store.clone(), vec![dir.path().to_path_buf()]);
+    let restorer = FsRestorer::new(store.clone());
+
+    let mut cp = new_checkpoint(Tier::A);
+    src.capture(&mut cp).unwrap();
+    store.save_checkpoint(&cp).unwrap();
+
+    fs::rename(&old_name, &new_name).unwrap();
+    fs::write(&new_name, b"after-rename").unwrap();
+
+    let scope = Scope {
+        all: true,
+        ..Default::default()
+    };
+    let sources: [&dyn ChangeSource; 1] = [&src];
+    let restorers: [&dyn Restorer; 1] = [&restorer];
+
+    // 1. Undo via planner: restores `old_name` and recycles `new_name`.
+    let undo_plan = build_plan(&cp, &sources, &restorers, &scope).unwrap();
+    let undo_reports = apply_plan(&undo_plan, &restorers, store.as_ref(), &scope).unwrap();
+    assert_eq!(undo_reports.len(), 1);
+    assert_eq!(undo_reports[0].outcome, StepOutcome::Done);
+    assert_eq!(fs::read(&old_name).unwrap(), b"before-rename");
+    assert!(!new_name.exists());
+
+    // 2. Redo via `fix-core`'s swapped rename redo step: recreates `new_name` AND recycles `old_name`!
+    let redo_plan = build_redo_plan(&undo_plan, &undo_reports, &restorers, &SystemClock).unwrap();
+    let redo_reports = apply_plan(&redo_plan, &restorers, store.as_ref(), &scope).unwrap();
+    assert_eq!(redo_reports.len(), 1);
+    assert_eq!(redo_reports[0].outcome, StepOutcome::Done);
+    assert_eq!(fs::read(&new_name).unwrap(), b"after-rename");
+    assert!(
+        !old_name.exists(),
+        "rename redo must recycle old_name so no duplicate file is left behind"
+    );
+
+    // 3. Forced rename undo when a separate file was recreated at `old_name` after preview:
+    //    `old_name`'s bytes MUST be saved to `store` before overwriting!
+    let dir2 = TempDir::new().unwrap();
+    let old2 = dir2.path().join("orig2.txt");
+    let new2 = dir2.path().join("moved2.txt");
+    fs::write(&old2, b"orig2-content").unwrap();
+
+    let src2 = FsSource::new(store.clone(), vec![dir2.path().to_path_buf()]);
+    let mut cp2 = new_checkpoint(Tier::A);
+    cp2.id = "cp-2".to_string();
+    src2.capture(&mut cp2).unwrap();
+    store.save_checkpoint(&cp2).unwrap();
+
+    fs::rename(&old2, &new2).unwrap();
+    let sources2: [&dyn ChangeSource; 1] = [&src2];
+    let undo_plan2 = build_plan(&cp2, &sources2, &restorers, &scope).unwrap();
+    assert_eq!(undo_plan2.steps.len(), 1);
+    assert!(matches!(
+        undo_plan2.steps[0].change.kind,
+        ChangeKind::Renamed { .. }
+    ));
+
+    fs::write(&old2, b"recreated-at-old-path").unwrap();
+    let expected_clobbered_hash = hex_lower(&Sha256::digest(b"recreated-at-old-path"));
+
+    // Without `--force`, planner refuses because rename destination (`old2`) now exists.
+    let refused_reports = apply_plan(&undo_plan2, &restorers, store.as_ref(), &scope).unwrap();
+    assert!(
+        matches!(refused_reports[0].outcome, StepOutcome::Refused(_)),
+        "expected refusal when old2 exists without --force, got {:?}",
+        refused_reports[0].outcome
+    );
+
+    // With `--force`, restorer saves `old2` to blob store before overwriting it.
+    let force_scope = Scope {
+        all: true,
+        force: true,
+        ..Default::default()
+    };
+    let forced_reports =
+        apply_plan(&undo_plan2, &restorers, store.as_ref(), &force_scope).unwrap();
+    assert_eq!(forced_reports[0].outcome, StepOutcome::Done);
+    assert_eq!(fs::read(&old2).unwrap(), b"orig2-content");
+    assert_eq!(
+        store.get(&expected_clobbered_hash).unwrap(),
+        b"recreated-at-old-path",
+        "overwritten old_path content must be preserved in the blob store"
+    );
+}
+
+#[test]
+fn locked_file_after_preview_surfaces_holder_before_drift_without_force() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use sysundo_core::plan::{apply_plan, build_plan};
+
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("lock_after_preview.txt");
+    fs::write(&file, b"v1").unwrap();
+
+    let store = Arc::new(MemStore::default());
+    let src = FsSource::new(store.clone(), vec![dir.path().to_path_buf()]);
+    let restorer = FsRestorer::new(store.clone());
+
+    let mut cp = new_checkpoint(Tier::A);
+    src.capture(&mut cp).unwrap();
+    store.save_checkpoint(&cp).unwrap();
+
+    fs::write(&file, b"v2").unwrap();
+
+    let scope = Scope {
+        all: true,
+        force: false,
+        ..Default::default()
+    };
+    let sources: [&dyn ChangeSource; 1] = [&src];
+    let restorers: [&dyn Restorer; 1] = [&restorer];
+
+    // Preview while file is UNLOCKED.
+    let plan = build_plan(&cp, &sources, &restorers, &scope).unwrap();
+    assert_eq!(plan.steps.len(), 1);
+    assert!(plan.steps[0].blocked.is_none());
+
+    // Now lock the file exclusively (`share_mode(0)`) so even hashing would fail.
+    let _exclusive = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(&file)
+        .unwrap();
+
+    // `apply_plan` WITHOUT `--force` must surface the open-file holder via `check_apply_block`
+    // rather than misreporting "target changed since preview".
+    let reports = apply_plan(&plan, &restorers, store.as_ref(), &scope).unwrap();
+    assert_eq!(reports.len(), 1);
+    match &reports[0].outcome {
+        StepOutcome::Refused(msg) => {
+            assert!(
+                msg.contains("in use"),
+                "expected open-file refusal, got: {msg}"
+            );
+            assert!(
+                !msg.contains("changed since preview"),
+                "must not misreport locked file as drift: {msg}"
+            );
+        }
+        other => panic!("expected StepOutcome::Refused, got {other:?}"),
+    }
+}
+
+#[test]
+fn junction_ancestor_and_suffix_rejoin_refused() {
+    use std::process::Command;
+
+    let dir = TempDir::new().unwrap();
+    let real_sub = dir.path().join("real_target");
+    fs::create_dir(&real_sub).unwrap();
+    fs::write(real_sub.join("inside.txt"), b"secret").unwrap();
+
+    // Create a junction to `real_target` (does not require elevation on Windows).
+    let junc = dir.path().join("junc_link");
+    let status = Command::new("cmd")
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            &junc.to_string_lossy(),
+            &real_sub.to_string_lossy(),
+        ])
+        .output()
+        .expect("run mklink /J");
+    assert!(
+        status.status.success(),
+        "mklink /J failed: {}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+
+    // Also create a junction to `C:\Windows` (read-only test of suffix re-join onto canonical
+    // ancestor; removed cleanly via `remove_dir` which deletes only the junction itself).
+    let win_junc = dir.path().join("win_junc");
+    let status2 = Command::new("cmd")
+        .args(["/C", "mklink", "/J", &win_junc.to_string_lossy(), r"C:\Windows"])
+        .output()
+        .expect("run mklink /J C:\\Windows");
+    assert!(status2.status.success());
+
+    // 1. Suffix re-join catches nonexistent path through a junction pointing to a denied dir.
+    let escaped = win_junc.join("nonexistent_subdir").join("payload.dll");
+    assert!(
+        crate::restorer::path_or_canonical_parent_denied(&escaped).is_some(),
+        "expected denied for suffix through junction to C:\\Windows"
+    );
+
+    // 2. Ancestor reparse point detection rejects paths through `junc`.
+    let through_junc = junc.join("inside.txt");
+    assert!(has_reparse_point_in_chain(&through_junc).unwrap().is_some());
+
+    // 3. `capture_scope` on junction root must NOT follow the junction.
+    let store = Arc::new(MemStore::default());
+    let manifest = capture_scope(&junc, store.as_ref(), 1024 * 1024).unwrap();
+    assert!(manifest.entries.is_empty());
+
+    // 4. `atomic_write_file` and `recycle_path` refuse operating through `junc`.
+    assert!(
+        atomic_write_file(
+            &through_junc,
+            |f| f.write_all(b"evil").map_err(|e| e.to_string()),
+            None,
+            None,
+            None,
+        )
+        .is_err()
+    );
+    assert!(recycle_path(&through_junc).is_err());
+
+    // 5. `FsRestorer::apply` refuses writing through a junction.
+    let restorer = FsRestorer::new(store.clone());
+    let blob = store.put(b"evil").unwrap();
+    let step = PlanStep {
+        change: Change {
+            target: Target::File {
+                path: through_junc.clone(),
+            },
+            kind: ChangeKind::Modified,
+            attribution: Attribution::Unattributed,
+            first_ms: 0,
+            last_ms: 0,
+            drift_before_checkpoint: false,
+        },
+        action: RestoreAction::WriteFile {
+            from: PreImage::Blob(blob),
+        },
+        class: Class::Exact,
+        now: Fingerprint::Unknown,
+        blocked: None,
+    };
+    let report = restorer.apply(&step);
+    assert!(matches!(report.outcome, StepOutcome::Refused(_)));
+    assert_eq!(fs::read(real_sub.join("inside.txt")).unwrap(), b"secret");
+
+    // Clean up junctions before TempDir drops.
+    let _ = fs::remove_dir(&win_junc);
+    let _ = fs::remove_dir(&junc);
+}
+
+#[test]
+fn over_limit_snapshot_stream_is_classified_as_refused() {
+    struct OverLimitReader;
+    impl SnapshotReader for OverLimitReader {
+        fn read_snapshot_file(
+            &self,
+            _snapshot: &str,
+            _path: &Path,
+            _max_bytes: u64,
+            _out: &mut dyn Write,
+        ) -> Result<SnapshotFileMeta> {
+            Err("pre-image over 50 MB limit: snapshot stream exceeded cap".to_string())
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("huge.bin");
+    fs::write(&file, b"small").unwrap();
+
+    let store = Arc::new(MemStore::default());
+    let restorer = FsRestorer::new(store).with_snapshot_reader(Arc::new(OverLimitReader));
+
+    let step = PlanStep {
+        change: Change {
+            target: Target::File { path: file.clone() },
+            kind: ChangeKind::Modified,
+            attribution: Attribution::Agent {
+                actors: vec!["claude".to_string()],
+            },
+            first_ms: 0,
+            last_ms: 0,
+            drift_before_checkpoint: false,
+        },
+        action: RestoreAction::WriteFile {
+            from: PreImage::Snapshot {
+                snapshot: "snap-1".to_string(),
+                path: file,
+            },
+        },
+        class: Class::Exact,
+        now: Fingerprint::Unknown,
+        blocked: None,
+    };
+
+    let report = restorer.apply(&step);
+    assert!(
+        matches!(report.outcome, StepOutcome::Refused(ref m) if m.contains("over 50 MB")),
+        "over-limit snapshot error must be Refused, got {:?}",
+        report.outcome
+    );
+}
+
+#[test]
+fn snapshot_stream_verifies_exact_size_and_rejects_truncation_and_overflow() {
+    use std::io::Cursor;
+    use sysundo_core::protocol::Response;
+
+    fn encode_frames(frames: &[Response]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        for f in frames {
+            let payload = serde_json::to_vec(f).unwrap();
+            buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            buf.extend_from_slice(&payload);
+        }
+        buf
+    }
+
+    // 1. Exact match succeeds.
+    let ok_wire = encode_frames(&[
+        Response::FileMeta {
+            size: 11,
+            attributes: 0x20,
+            created: 1,
+            modified: 2,
+        },
+        Response::Chunk {
+            bytes: b"hello ".to_vec(),
+            last: false,
+        },
+        Response::Chunk {
+            bytes: b"world".to_vec(),
+            last: true,
+        },
+    ]);
+    let mut out = Vec::new();
+    let meta =
+        crate::snapshot::read_snapshot_stream(&mut Cursor::new(ok_wire), 1024, &mut out).unwrap();
+    assert_eq!(meta.size, 11);
+    assert_eq!(out, b"hello world");
+
+    // 2. Truncated stream (`written < meta.size` on `last: true`) fails.
+    let trunc_wire = encode_frames(&[
+        Response::FileMeta {
+            size: 11,
+            attributes: 0x20,
+            created: 1,
+            modified: 2,
+        },
+        Response::Chunk {
+            bytes: b"hello".to_vec(),
+            last: true,
+        },
+    ]);
+    let err =
+        crate::snapshot::read_snapshot_stream(&mut Cursor::new(trunc_wire), 1024, &mut Vec::new())
+            .unwrap_err();
+    assert!(err.contains("truncated"), "expected truncation error, got: {err}");
+
+    // 3. Stream exceeding cap returns over-limit error.
+    let big_wire = encode_frames(&[
+        Response::FileMeta {
+            size: 2048,
+            attributes: 0x20,
+            created: 1,
+            modified: 2,
+        },
+    ]);
+    let err =
+        crate::snapshot::read_snapshot_stream(&mut Cursor::new(big_wire), 1024, &mut Vec::new())
+            .unwrap_err();
+    assert!(err.contains("over ") && err.contains(" limit"), "got: {err}");
+
+    // 4. Verify `CLIENT_PIPE_ACCESS` omits `FILE_CREATE_PIPE_INSTANCE` (0x0004).
+    assert_eq!(CLIENT_PIPE_ACCESS, 0x0012_019b);
+    assert_eq!(CLIENT_PIPE_ACCESS & 0x0004, 0);
+}
