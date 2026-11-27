@@ -339,7 +339,7 @@ impl<S: Store> FsRestorer<S> {
                 }
                 Ok(())
             }
-            PreImage::Absent | PreImage::Reg(_) => {
+            PreImage::Absent | PreImage::RegBlob(_) => {
                 Err("invalid PreImage variant for RestoreAction::WriteFile".to_string())
             }
         }
@@ -481,6 +481,31 @@ impl<S: Store> Restorer for FsRestorer<S> {
             }
             other => Err(format!("FsRestorer cannot fingerprint target: {other:?}")),
         }
+    }
+
+    fn check_apply_block(&self, step: &PlanStep) -> Option<String> {
+        if !matches!(
+            step.action,
+            RestoreAction::WriteFile { .. } | RestoreAction::Recycle
+        ) {
+            return None;
+        }
+        let Target::File { path } = &step.change.target else {
+            return None;
+        };
+        if path.exists()
+            && let Err(reason) = Self::check_in_use(path)
+        {
+            return Some(reason);
+        }
+        if let ChangeKind::Renamed { from } = &step.change.kind
+            && from.exists()
+            && normalize_path_key(from) != normalize_path_key(path)
+            && let Err(reason) = Self::check_in_use(from)
+        {
+            return Some(reason);
+        }
+        None
     }
 
     fn apply(&self, step: &PlanStep) -> StepReport {

@@ -61,13 +61,47 @@ pub fn parse_id_ms(id: &str) -> Option<u128> {
     ms.parse().ok()
 }
 
-/// Validate that an ID is safe to embed as a filename stem (no path separators, traversal or NUL).
+/// Validate that an ID is safe to embed as a filename stem (no path separators, traversal,
+/// Windows reserved device names, or NUL).
 pub fn is_valid_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 128
-        && id
+    if id.is_empty()
+        || id.len() > 128
+        || !id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return false;
+    }
+    !is_windows_reserved_name(id)
+}
+
+fn is_windows_reserved_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
 }
 
 /// Validate a lowercase 64-character hex SHA-256 blob hash.
@@ -96,7 +130,7 @@ mod tests {
     }
 
     #[test]
-    fn id_validation_rejects_path_traversal() {
+    fn id_validation_rejects_path_traversal_and_reserved_names() {
         assert!(is_valid_id("0001700000000000-0000000042-00000000"));
         assert!(is_valid_id("cp_1-test"));
         assert!(!is_valid_id(""));
@@ -105,6 +139,9 @@ mod tests {
         assert!(!is_valid_id("a/b"));
         assert!(!is_valid_id("a..b"));
         assert!(!is_valid_id("a\0b"));
+        for reserved in ["CON", "con", "NUL", "Prn", "AUX", "COM1", "com9", "LPT1", "lpt9"] {
+            assert!(!is_valid_id(reserved), "should reject {reserved}");
+        }
     }
 
     #[test]

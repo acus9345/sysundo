@@ -44,9 +44,10 @@ fn run(cli: Cli) -> Result<(), String> {
     };
     let ctx = AppContext::open_default(store_dir, cli.tier)?;
 
-    // Cheap retention check on CLI startup (never print to stdout on `mcp`).
+    // Cheap retention check on CLI startup (never print to stdout on `mcp`). Uses a grace window
+    // for unreferenced blobs so concurrent in-flight checkpoints/applies cannot lose new blobs.
     if !matches!(cli.command, Commands::Mcp | Commands::Gc | Commands::Broker { .. }) {
-        let _ = ctx.store.gc();
+        let _ = ctx.fs_store.gc_background();
     }
 
     match cli.command {

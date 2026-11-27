@@ -177,6 +177,7 @@ pub fn format_action(action: &RestoreAction) -> String {
         RestoreAction::SetRegValue { .. } => "restore reg value".into(),
         RestoreAction::DeleteRegValue => "delete reg value".into(),
         RestoreAction::DeleteRegKey => "export+delete reg key".into(),
+        RestoreAction::RestoreRegKey { .. } => "restore reg key".into(),
         RestoreAction::PlaceWindow { rect, show_cmd } => {
             format!(
                 "place ({},{},{},{}) cmd={show_cmd}",
@@ -421,7 +422,7 @@ pub fn format_bytes(bytes: u64) -> String {
 mod tests {
     use super::*;
     use std::path::PathBuf;
-    use sysundo_core::model::{Change, Fingerprint, PreImage, RegData};
+    use sysundo_core::model::{Change, Fingerprint, PreImage};
 
     #[test]
     fn preview_table_never_leaks_contents_and_shows_tier_a_hint() {
@@ -468,7 +469,7 @@ mod tests {
                         drift_before_checkpoint: false,
                     },
                     action: RestoreAction::SetRegValue {
-                        data: RegData::Sz(secret.into()),
+                        from: "cafebabe".repeat(8),
                     },
                     class: Class::Exact,
                     now: Fingerprint::Unknown,

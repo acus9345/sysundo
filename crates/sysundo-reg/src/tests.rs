@@ -222,7 +222,7 @@ fn round_trip_every_reg_value_type_and_default_value() {
     // Apply redo for each value to confirm post-state is reproduced!
     for (ch, redo) in redo_steps {
         let redo_action = match redo {
-            Some(PreImage::Reg(data)) => RestoreAction::SetRegValue { data },
+            Some(PreImage::RegBlob(from)) => RestoreAction::SetRegValue { from },
             Some(PreImage::Absent) => RestoreAction::DeleteRegValue,
             other => panic!("unexpected redo pre-image: {other:?}"),
         };
@@ -483,7 +483,7 @@ fn fingerprint_detects_registry_drift_and_tier_b_snapshot_restore() {
     let mock = Arc::new(MockSnapReg {
         values: vec![("setting".to_string(), RegData::Sz("snapshot-v0".to_string()))],
     });
-    let restorer = RegRestorer::new(store).with_snapshot_reader(mock);
+    let restorer = RegRestorer::new(store.clone()).with_snapshot_reader(mock);
 
     let target = Target::RegValue {
         hive: Hive::Hkcu,
@@ -527,20 +527,23 @@ fn fingerprint_detects_registry_drift_and_tier_b_snapshot_restore() {
     });
 
     let step = restorer.plan_step(&cp, &changes[0]).unwrap();
-    assert_eq!(
-        step.action,
-        RestoreAction::SetRegValue {
-            data: RegData::Sz("snapshot-v0".to_string())
-        }
-    );
+    let expected_blob = match &step.action {
+        RestoreAction::SetRegValue { from } => from.clone(),
+        other => panic!("expected SetRegValue, got {other:?}"),
+    };
+    let decoded_pre: RegData = serde_json::from_slice(&store.get(&expected_blob).unwrap()).unwrap();
+    assert_eq!(decoded_pre, RegData::Sz("snapshot-v0".to_string()));
+
     let report = restorer.apply(&step);
     assert_eq!(report.outcome, StepOutcome::Done);
     assert_eq!(
         read_single_value(Hive::Hkcu, &guard.key, "setting").unwrap(),
         Some(RegData::Sz("snapshot-v0".to_string()))
     );
-    assert_eq!(
-        report.redo,
-        Some(PreImage::Reg(RegData::Sz("live-v2".to_string())))
-    );
+    let redo_hash = match &report.redo {
+        Some(PreImage::RegBlob(h)) => h,
+        other => panic!("expected RegBlob redo, got {other:?}"),
+    };
+    let decoded_redo: RegData = serde_json::from_slice(&store.get(redo_hash).unwrap()).unwrap();
+    assert_eq!(decoded_redo, RegData::Sz("live-v2".to_string()));
 }

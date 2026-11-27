@@ -113,6 +113,29 @@ pub fn build_plan_with_clock(
             };
 
             let mut step = restorer.plan_step(checkpoint, &change)?;
+            // Guard DeleteRegKey against deleting an ancestor of any compiled-in denied key.
+            if matches!(step.action, RestoreAction::DeleteRegKey)
+                && let Target::RegKey { hive, key } = &step.change.target
+                && let Some(why) = denylist::reg_has_denied_descendant(*hive, key)
+            {
+                let reason = format!("denied: subtree contains {why}");
+                step.action = RestoreAction::Skip;
+                step.class = Class::None(reason.clone());
+                step.blocked = Some(reason);
+            }
+            // Guard rename undo when the original (`from`) path already exists on disk.
+            if !matches!(step.action, RestoreAction::Skip)
+                && !matches!(step.class, Class::None(_))
+                && let Some(from_target) = rename_source_target(&step.change.target, &step.change.kind)
+            {
+                let from_fp = restorer.fingerprint(&from_target)?;
+                if from_fp != Fingerprint::Absent && from_fp != Fingerprint::Unknown {
+                    append_block(
+                        &mut step.blocked,
+                        "drift: rename destination already exists",
+                    );
+                }
+            }
             apply_block_rules(&mut step);
             steps.push(step);
         }
@@ -146,6 +169,17 @@ pub fn apply_plan(
             reports.push(StepReport {
                 target: target.clone(),
                 outcome: StepOutcome::Refused(reason),
+                redo: None,
+            });
+            continue;
+        }
+        if matches!(step.action, RestoreAction::DeleteRegKey)
+            && let Target::RegKey { hive, key } = target
+            && let Some(why) = denylist::reg_has_denied_descendant(*hive, key)
+        {
+            reports.push(StepReport {
+                target: target.clone(),
+                outcome: StepOutcome::Refused(format!("denied: subtree contains {why}")),
                 redo: None,
             });
             continue;
@@ -233,6 +267,18 @@ pub fn apply_plan(
             continue;
         };
 
+        // 5b. Non-overridable pre-apply block check (e.g., open-file Restart Manager check) runs
+        //     BEFORE fingerprint drift so exclusively locked files report their holder rather than
+        //     misleading post-preview drift.
+        if let Some(reason) = restorer.check_apply_block(step) {
+            reports.push(StepReport {
+                target: target.clone(),
+                outcome: StepOutcome::Refused(reason),
+                redo: None,
+            });
+            continue;
+        }
+
         // 6. Re-check fingerprint against preview state (refuse on drift unless --force).
         match restorer.fingerprint(target) {
             Ok(current_fp) => {
@@ -254,6 +300,36 @@ pub fn apply_plan(
                     redo: None,
                 });
                 continue;
+            }
+        }
+
+        // 6b. For renames, also ensure the restored destination (`from`) is still absent unless
+        //     `--force` was passed, so an unrelated file created at `from` is never clobbered.
+        if !scope.force
+            && let Some(from_target) = rename_source_target(target, &step.change.kind)
+        {
+            match restorer.fingerprint(&from_target) {
+                Ok(fp) if fp != Fingerprint::Absent && fp != Fingerprint::Unknown => {
+                    reports.push(StepReport {
+                        target: target.clone(),
+                        outcome: StepOutcome::Refused(
+                            "rename destination path already exists (changed since preview; pass --force to override)".to_string(),
+                        ),
+                        redo: None,
+                    });
+                    continue;
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    reports.push(StepReport {
+                        target: target.clone(),
+                        outcome: StepOutcome::Failed(format!(
+                            "rename destination fingerprint check failed: {err}"
+                        )),
+                        redo: None,
+                    });
+                    continue;
+                }
             }
         }
 
@@ -284,9 +360,63 @@ pub fn build_redo_plan(
             continue;
         };
 
+        let orig_step = original_plan
+            .steps
+            .iter()
+            .find(|s| s.change.target == report.target);
+
+        // If the original undone step was a rename (`old_path -> new_path`), redo swaps `target`
+        // and `from` so the restorer writes/recreates `new_path` (`from`) and recycles `old_path`
+        // (`target`) atomically.
+        let (redo_target, redo_kind, is_rename_redo) = match (orig_step, &report.target) {
+            (
+                Some(PlanStep {
+                    change:
+                        Change {
+                            kind: ChangeKind::Renamed { from: old_path },
+                            ..
+                        },
+                    ..
+                }),
+                Target::File { path: new_path },
+            ) if !paths_equal_ci(old_path, new_path) => (
+                Target::File {
+                    path: old_path.clone(),
+                },
+                ChangeKind::Renamed {
+                    from: new_path.clone(),
+                },
+                true,
+            ),
+            (
+                Some(PlanStep {
+                    change:
+                        Change {
+                            kind: ChangeKind::Renamed { from: old_path },
+                            ..
+                        },
+                    ..
+                }),
+                Target::Dir { path: new_path },
+            ) if !paths_equal_ci(old_path, new_path) => (
+                Target::Dir {
+                    path: old_path.clone(),
+                },
+                ChangeKind::Renamed {
+                    from: new_path.clone(),
+                },
+                true,
+            ),
+            _ => (
+                report.target.clone(),
+                redo_change_kind(&report.target, redo),
+                false,
+            ),
+        };
+
         let change = Change {
-            target: report.target.clone(),
-            kind: redo_change_kind(&report.target, redo),
+            target: redo_target.clone(),
+            kind: redo_kind.clone(),
             attribution: Attribution::Agent {
                 actors: vec!["sysundo-redo".to_string()],
             },
@@ -295,7 +425,7 @@ pub fn build_redo_plan(
             drift_before_checkpoint: false,
         };
 
-        if let Some(reason) = target_denied(&report.target, None) {
+        if let Some(reason) = target_denied(&redo_target, Some(&redo_kind)) {
             steps.push(PlanStep {
                 change,
                 action: RestoreAction::Skip,
@@ -306,17 +436,43 @@ pub fn build_redo_plan(
             continue;
         }
 
-        let (action, class) = redo_action_and_class(&report.target, redo.clone());
-        let blocked = match &class {
+        let (mut action, mut class) = if is_rename_redo {
+            match (&redo_target, redo.clone()) {
+                (Target::File { .. }, from @ (PreImage::Blob(_) | PreImage::Snapshot { .. })) => {
+                    (RestoreAction::WriteFile { from }, Class::Exact)
+                }
+                (Target::Dir { .. }, _) => (RestoreAction::MakeDir, Class::Exact),
+                (_, other) => redo_action_and_class(&redo_target, other),
+            }
+        } else {
+            redo_action_and_class(&redo_target, redo.clone())
+        };
+        let mut blocked = match &class {
             Class::None(reason) => Some(reason.clone()),
             _ => None,
         };
 
-        let kind = target_kind(&report.target);
+        if matches!(action, RestoreAction::DeleteRegKey)
+            && let Target::RegKey { hive, key } = &redo_target
+            && let Some(why) = denylist::reg_has_denied_descendant(*hive, key)
+        {
+            let reason = format!("denied: subtree contains {why}");
+            action = RestoreAction::Skip;
+            class = Class::None(reason.clone());
+            blocked = Some(reason);
+        }
+
+        let kind = target_kind(&redo_target);
         let now = if matches!(action, RestoreAction::Skip) {
             Fingerprint::Unknown
         } else if let Some(restorer) = find_restorer(restorers, kind) {
-            restorer.fingerprint(&report.target)?
+            if let Some(from_target) = rename_source_target(&redo_target, &redo_kind) {
+                let from_fp = restorer.fingerprint(&from_target)?;
+                if from_fp != Fingerprint::Absent && from_fp != Fingerprint::Unknown {
+                    append_block(&mut blocked, "drift: rename destination already exists");
+                }
+            }
+            restorer.fingerprint(&redo_target)?
         } else {
             Fingerprint::Unknown
         };
@@ -358,11 +514,14 @@ fn redo_action_and_class(target: &Target, redo: PreImage) -> (RestoreAction, Cla
         }
         (Target::Dir { .. }, PreImage::Absent) => (RestoreAction::Recycle, Class::Exact),
         (Target::Dir { .. }, _) => (RestoreAction::MakeDir, Class::Exact),
-        (Target::RegValue { .. }, PreImage::Reg(data)) => {
-            (RestoreAction::SetRegValue { data }, Class::Exact)
+        (Target::RegValue { .. }, PreImage::RegBlob(from) | PreImage::Blob(from)) => {
+            (RestoreAction::SetRegValue { from }, Class::Exact)
         }
         (Target::RegValue { .. }, PreImage::Absent) => {
             (RestoreAction::DeleteRegValue, Class::Exact)
+        }
+        (Target::RegKey { .. }, PreImage::Blob(from)) => {
+            (RestoreAction::RestoreRegKey { from }, Class::Exact)
         }
         (Target::RegKey { .. }, PreImage::Absent) => (RestoreAction::DeleteRegKey, Class::Exact),
         (Target::Clipboard, PreImage::Blob(from)) => {
@@ -372,6 +531,25 @@ fn redo_action_and_class(target: &Target, redo: PreImage) -> (RestoreAction, Cla
             RestoreAction::Skip,
             Class::None("redo not supported for this target/pre-image".to_string()),
         ),
+    }
+}
+
+fn paths_equal_ci(a: &Path, b: &Path) -> bool {
+    denylist::normalize_path(a) == denylist::normalize_path(b)
+}
+
+fn rename_source_target(target: &Target, kind: &ChangeKind) -> Option<Target> {
+    let ChangeKind::Renamed { from } = kind else {
+        return None;
+    };
+    match target {
+        Target::File { path } if !paths_equal_ci(path, from) => {
+            Some(Target::File { path: from.clone() })
+        }
+        Target::Dir { path } if !paths_equal_ci(path, from) => {
+            Some(Target::Dir { path: from.clone() })
+        }
+        _ => None,
     }
 }
 
@@ -456,9 +634,9 @@ fn sort_steps(steps: &mut [PlanStep]) {
 /// Phase order from spec:
 /// 0. MakeDir (shallowest first)
 /// 1. WriteFile (non-rename)
-/// 2. Renames (`ChangeKind::Renamed`)
+/// 2. Renames (`ChangeKind::Renamed`: files first, then dirs deepest-first so recycled parent dirs are empty)
 /// 3. Recycle (deepest first, files before dirs)
-/// 4. Registry (`SetRegValue` shallowest -> `DeleteRegValue` -> `DeleteRegKey` deepest)
+/// 4. Registry (`RestoreRegKey` shallowest -> `SetRegValue` shallowest -> `DeleteRegValue` -> `DeleteRegKey` deepest)
 /// 5. PlaceWindow
 /// 6. SetClipboard
 /// 7. CloseWindows
@@ -482,10 +660,15 @@ fn step_sort_key(step: &PlanStep) -> StepKey<'_> {
     }
 
     if matches!(step.change.kind, ChangeKind::Renamed { .. }) {
+        let (sub_order, depth_key) = match &step.change.target {
+            Target::File { .. } => (0, 0),
+            Target::Dir { .. } => (1, usize::MAX - target_path_depth(&step.change.target)),
+            _ => (2, 0),
+        };
         return StepKey {
             phase: 2,
-            sub_order: 0,
-            depth_key: 0,
+            sub_order,
+            depth_key,
             target: &step.change.target,
         };
     }
@@ -517,21 +700,27 @@ fn step_sort_key(step: &PlanStep) -> StepKey<'_> {
                 target: &step.change.target,
             }
         }
-        RestoreAction::SetRegValue { .. } => StepKey {
+        RestoreAction::RestoreRegKey { .. } => StepKey {
             phase: 4,
             sub_order: 0,
             depth_key: target_reg_depth(&step.change.target),
             target: &step.change.target,
         },
-        RestoreAction::DeleteRegValue => StepKey {
+        RestoreAction::SetRegValue { .. } => StepKey {
             phase: 4,
             sub_order: 1,
+            depth_key: target_reg_depth(&step.change.target),
+            target: &step.change.target,
+        },
+        RestoreAction::DeleteRegValue => StepKey {
+            phase: 4,
+            sub_order: 2,
             depth_key: usize::MAX - target_reg_depth(&step.change.target),
             target: &step.change.target,
         },
         RestoreAction::DeleteRegKey => StepKey {
             phase: 4,
-            sub_order: 2,
+            sub_order: 3,
             depth_key: usize::MAX - target_reg_depth(&step.change.target),
             target: &step.change.target,
         },
@@ -736,6 +925,7 @@ mod tests {
         kind: Kind,
         specs: HashMap<Target, PlannedSpec>,
         fingerprints: Mutex<HashMap<Target, Fingerprint>>,
+        apply_blocks: Mutex<HashMap<Target, String>>,
         applied: Mutex<Vec<Target>>,
     }
 
@@ -745,6 +935,7 @@ mod tests {
                 kind,
                 specs: HashMap::new(),
                 fingerprints: Mutex::new(HashMap::new()),
+                apply_blocks: Mutex::new(HashMap::new()),
                 applied: Mutex::new(Vec::new()),
             }
         }
@@ -771,6 +962,12 @@ mod tests {
         }
         fn set_fingerprint(&self, target: &Target, fp: Fingerprint) {
             self.fingerprints.lock().unwrap().insert(target.clone(), fp);
+        }
+        fn set_apply_block(&self, target: &Target, reason: &str) {
+            self.apply_blocks
+                .lock()
+                .unwrap()
+                .insert(target.clone(), reason.to_string());
         }
         fn applied(&self) -> Vec<Target> {
             self.applied.lock().unwrap().clone()
@@ -805,6 +1002,13 @@ mod tests {
                 .get(target)
                 .cloned()
                 .unwrap_or(Fingerprint::Unknown))
+        }
+        fn check_apply_block(&self, step: &PlanStep) -> Option<String> {
+            self.apply_blocks
+                .lock()
+                .unwrap()
+                .get(&step.change.target)
+                .cloned()
         }
         fn apply(&self, step: &PlanStep) -> StepReport {
             self.applied.lock().unwrap().push(step.change.target.clone());
@@ -1008,7 +1212,7 @@ mod tests {
             r_agent.clone(),
             fp_val("dark"),
             RestoreAction::SetRegValue {
-                data: RegData::Sz("light".into()),
+                from: "e".repeat(64),
             },
             Class::Exact,
             None,
@@ -1064,9 +1268,19 @@ mod tests {
         let dir_child = dir_target(r"C:\work\a\b");
         let file_write = file_target(r"C:\work\a\b\restored.txt");
         let file_renamed = file_target(r"C:\work\new_name.txt");
+        let dir_renamed_parent = dir_target(r"C:\work\rnew");
+        let dir_renamed_child = dir_target(r"C:\work\rnew\sub");
         let file_created_deep = file_target(r"C:\work\tmp\inner\new.txt");
         let dir_created_deep = dir_target(r"C:\work\tmp\inner");
         let dir_created_shallow = dir_target(r"C:\work\tmp");
+        let reg_restore_key_parent = Target::RegKey {
+            hive: Hive::Hkcu,
+            key: r"Software\App\Restored".into(),
+        };
+        let reg_restore_key_child = Target::RegKey {
+            hive: Hive::Hkcu,
+            key: r"Software\App\Restored\Child".into(),
+        };
         let reg_set = Target::RegValue {
             hive: Hive::Hkcu,
             key: r"Software\App".into(),
@@ -1110,6 +1324,20 @@ mod tests {
                 change(dir_created_deep.clone(), ChangeKind::Created, agent()),
                 change(file_created_deep.clone(), ChangeKind::Created, agent()),
                 change(
+                    dir_renamed_parent.clone(),
+                    ChangeKind::Renamed {
+                        from: PathBuf::from(r"C:\work\rold"),
+                    },
+                    agent(),
+                ),
+                change(
+                    dir_renamed_child.clone(),
+                    ChangeKind::Renamed {
+                        from: PathBuf::from(r"C:\work\rold\sub"),
+                    },
+                    agent(),
+                ),
+                change(
                     file_renamed.clone(),
                     ChangeKind::Renamed {
                         from: PathBuf::from(r"C:\work\old_name.txt"),
@@ -1128,6 +1356,8 @@ mod tests {
                 change(reg_del_key_child.clone(), ChangeKind::Created, agent()),
                 change(reg_del_val.clone(), ChangeKind::Created, agent()),
                 change(reg_set.clone(), ChangeKind::Modified, agent()),
+                change(reg_restore_key_child.clone(), ChangeKind::Deleted, agent()),
+                change(reg_restore_key_parent.clone(), ChangeKind::Deleted, agent()),
             ],
         };
         let win_src = FakeSource {
@@ -1166,16 +1396,38 @@ mod tests {
                 None,
                 None,
             )
+            .with_target(dir_renamed_parent.clone(), fp_val("d1"), RestoreAction::MakeDir, Class::Exact, None, None)
+            .with_target(dir_renamed_child.clone(), fp_val("d2"), RestoreAction::MakeDir, Class::Exact, None, None)
             .with_target(file_created_deep.clone(), fp_val("now"), RestoreAction::Recycle, Class::Exact, None, None)
             .with_target(dir_created_deep.clone(), fp_val("now"), RestoreAction::Recycle, Class::Exact, None, None)
             .with_target(dir_created_shallow.clone(), fp_val("now"), RestoreAction::Recycle, Class::Exact, None, None);
 
         let reg_rest = FakeRestorer::new(Kind::Reg)
             .with_target(
+                reg_restore_key_parent.clone(),
+                Fingerprint::Absent,
+                RestoreAction::RestoreRegKey {
+                    from: "4".repeat(64),
+                },
+                Class::Exact,
+                None,
+                None,
+            )
+            .with_target(
+                reg_restore_key_child.clone(),
+                Fingerprint::Absent,
+                RestoreAction::RestoreRegKey {
+                    from: "5".repeat(64),
+                },
+                Class::Exact,
+                None,
+                None,
+            )
+            .with_target(
                 reg_set.clone(),
                 fp_val("new"),
                 RestoreAction::SetRegValue {
-                    data: RegData::Dword(1),
+                    from: "6".repeat(64),
                 },
                 Class::Exact,
                 None,
@@ -1227,9 +1479,13 @@ mod tests {
                 dir_child,
                 file_write,
                 file_renamed,
+                dir_renamed_child,
+                dir_renamed_parent,
                 file_created_deep,
                 dir_created_deep,
                 dir_created_shallow,
+                reg_restore_key_parent,
+                reg_restore_key_child,
                 reg_set,
                 reg_del_val,
                 reg_del_key_child,
@@ -1695,7 +1951,7 @@ mod tests {
     }
 
     #[test]
-    fn redo_plan_skips_refused_and_maps_absent_reg_and_clipboard() {
+    fn redo_plan_skips_refused_and_maps_absent_reg_key_and_clipboard() {
         let orig_plan = Plan {
             id: "plan-1".into(),
             checkpoint: "cp-1".into(),
@@ -1708,6 +1964,12 @@ mod tests {
             key: r"Software\App".into(),
             name: "Count".into(),
         };
+        let reg_key = Target::RegKey {
+            hive: Hive::Hkcu,
+            key: r"Software\App\NewSubKey".into(),
+        };
+        let reg_blob = "a".repeat(64);
+        let reg_key_blob = "b".repeat(64);
         let clip_hash = "c".repeat(64);
         let reports = vec![
             StepReport {
@@ -1718,7 +1980,12 @@ mod tests {
             StepReport {
                 target: reg_val.clone(),
                 outcome: StepOutcome::Done,
-                redo: Some(PreImage::Reg(RegData::Dword(42))),
+                redo: Some(PreImage::RegBlob(reg_blob.clone())),
+            },
+            StepReport {
+                target: reg_key.clone(),
+                outcome: StepOutcome::Done,
+                redo: Some(PreImage::Blob(reg_key_blob.clone())),
             },
             StepReport {
                 target: Target::Clipboard,
@@ -1738,16 +2005,227 @@ mod tests {
         let restorers: [&dyn Restorer; 3] = [&fs_rest, &reg_rest, &clip_rest];
 
         let redo = build_redo_plan(&orig_plan, &reports, &restorers, &FixedClock(2_000)).unwrap();
-        assert_eq!(redo.steps.len(), 3);
+        assert_eq!(redo.steps.len(), 4);
         assert_eq!(redo.steps[0].target_action(), (&f_created, &RestoreAction::Recycle));
+        // Phase 4: RestoreRegKey comes BEFORE SetRegValue.
         assert_eq!(
             redo.steps[1].target_action(),
-            (&reg_val, &RestoreAction::SetRegValue { data: RegData::Dword(42) })
+            (&reg_key, &RestoreAction::RestoreRegKey { from: reg_key_blob })
         );
         assert_eq!(
             redo.steps[2].target_action(),
+            (&reg_val, &RestoreAction::SetRegValue { from: reg_blob })
+        );
+        assert_eq!(
+            redo.steps[3].target_action(),
             (&Target::Clipboard, &RestoreAction::SetClipboard { from: clip_hash })
         );
+    }
+
+    #[test]
+    fn rename_undo_guards_from_path_and_redo_carries_swapped_from() {
+        let cp = dummy_checkpoint();
+        let old_path = PathBuf::from(r"C:\work\rename-src.txt");
+        let new_path = PathBuf::from(r"C:\work\rename-dst.txt");
+        let old_target = Target::File {
+            path: old_path.clone(),
+        };
+        let new_target = Target::File {
+            path: new_path.clone(),
+        };
+        let pre_hash = "1".repeat(64);
+        let redo_hash = "2".repeat(64);
+
+        let fs_src = FakeSource {
+            kind: Kind::Fs,
+            changes: vec![change(
+                new_target.clone(),
+                ChangeKind::Renamed {
+                    from: old_path.clone(),
+                },
+                Attribution::Agent {
+                    actors: vec!["claude".into()],
+                },
+            )],
+        };
+        let fs_rest = FakeRestorer::new(Kind::Fs)
+            .with_target(
+                new_target.clone(),
+                fp_val("dst-v1"),
+                RestoreAction::WriteFile {
+                    from: PreImage::Blob(pre_hash),
+                },
+                Class::Exact,
+                None,
+                Some(PreImage::Blob(redo_hash.clone())),
+            );
+        fs_rest.set_fingerprint(&old_target, Fingerprint::Absent);
+
+        let sources: [&dyn ChangeSource; 1] = [&fs_src];
+        let restorers: [&dyn Restorer; 1] = [&fs_rest];
+        let plan = build_plan_with_clock(&cp, &sources, &restorers, &Scope::default(), &FixedClock(100)).unwrap();
+        assert!(plan.steps[0].blocked.is_none());
+
+        // If an unrelated file appears at `old_path` after preview, apply refuses without `--force`.
+        fs_rest.set_fingerprint(&old_target, fp_val("unrelated-user-file"));
+        let store = MemStore::new();
+        let refused = apply_plan(&plan, &restorers, &store, &Scope::default()).unwrap();
+        assert!(
+            matches!(&refused[0].outcome, StepOutcome::Refused(m) if m.contains("rename destination path already exists")),
+            "got {:?}",
+            refused[0].outcome
+        );
+
+        // Once `old_path` is absent again, undo succeeds.
+        fs_rest.set_fingerprint(&old_target, Fingerprint::Absent);
+        let undo_reports = apply_plan(&plan, &restorers, &store, &Scope::default()).unwrap();
+        assert_eq!(undo_reports[0].outcome, StepOutcome::Done);
+
+        // After undo: `old_path` exists and `new_path` is absent.
+        fs_rest.set_fingerprint(&old_target, fp_val("src-restored"));
+        fs_rest.set_fingerprint(&new_target, Fingerprint::Absent);
+
+        // Redo plan swaps `target = old_path` and `kind = Renamed { from: new_path }` so
+        // `FsRestorer::apply` restores `new_path` and recycles `old_path`.
+        let redo_plan = build_redo_plan(&plan, &undo_reports, &restorers, &FixedClock(200)).unwrap();
+        assert_eq!(redo_plan.steps.len(), 1);
+        assert_eq!(redo_plan.steps[0].change.target, old_target);
+        assert_eq!(
+            redo_plan.steps[0].change.kind,
+            ChangeKind::Renamed {
+                from: new_path.clone()
+            }
+        );
+        assert_eq!(
+            redo_plan.steps[0].action,
+            RestoreAction::WriteFile {
+                from: PreImage::Blob(redo_hash)
+            }
+        );
+        assert_eq!(redo_plan.steps[0].now, fp_val("src-restored"));
+        assert!(redo_plan.steps[0].blocked.is_none());
+
+        // Applying redo runs cleanly when `new_path` is absent.
+        let redo_reports = apply_plan(&redo_plan, &restorers, &store, &Scope::default()).unwrap();
+        assert_eq!(redo_reports[0].outcome, StepOutcome::Done);
+    }
+
+    #[test]
+    fn delete_reg_key_with_denied_descendant_is_refused_even_with_force() {
+        let cp = dummy_checkpoint();
+        let ancestor = Target::RegKey {
+            hive: Hive::Hkcu,
+            key: r"Software\Microsoft\Windows\CurrentVersion".into(),
+        };
+        let reg_src = FakeSource {
+            kind: Kind::Reg,
+            changes: vec![change(
+                ancestor.clone(),
+                ChangeKind::Created,
+                Attribution::Agent {
+                    actors: vec!["claude".into()],
+                },
+            )],
+        };
+        let reg_rest = FakeRestorer::new(Kind::Reg).with_target(
+            ancestor.clone(),
+            fp_val("k"),
+            RestoreAction::DeleteRegKey,
+            Class::Exact,
+            None,
+            None,
+        );
+        let sources: [&dyn ChangeSource; 1] = [&reg_src];
+        let restorers: [&dyn Restorer; 1] = [&reg_rest];
+
+        // build_plan marks it Class::None("denied: subtree contains ADR-006 ...").
+        let plan = build_plan_with_clock(&cp, &sources, &restorers, &Scope::default(), &FixedClock(100)).unwrap();
+        assert_eq!(plan.steps[0].action, RestoreAction::Skip);
+        assert!(matches!(&plan.steps[0].class, Class::None(m) if m.contains("ADR-006")));
+
+        // Even a forged/tampered plan with DeleteRegKey + force=true is refused by apply_plan.
+        let forged = Plan {
+            id: "forged-reg".into(),
+            checkpoint: cp.id,
+            created_ms: 100,
+            steps: vec![PlanStep {
+                change: change(
+                    ancestor,
+                    ChangeKind::Created,
+                    Attribution::Agent {
+                        actors: vec!["claude".into()],
+                    },
+                ),
+                action: RestoreAction::DeleteRegKey,
+                class: Class::Exact,
+                now: fp_val("k"),
+                blocked: None,
+            }],
+        };
+        let store = MemStore::new();
+        let force = Scope {
+            force: true,
+            ..Scope::default()
+        };
+        let reports = apply_plan(&forged, &restorers, &store, &force).unwrap();
+        assert!(matches!(&reports[0].outcome, StepOutcome::Refused(m) if m.contains("ADR-006")));
+        assert!(reg_rest.applied().is_empty());
+    }
+
+    #[test]
+    fn locked_file_check_surfaces_before_fingerprint_drift() {
+        let cp = dummy_checkpoint();
+        let f = file_target(r"C:\work\locked.txt");
+        let fs_src = FakeSource {
+            kind: Kind::Fs,
+            changes: vec![change(
+                f.clone(),
+                ChangeKind::Modified,
+                Attribution::Agent {
+                    actors: vec!["claude".into()],
+                },
+            )],
+        };
+        let fs_rest = FakeRestorer::new(Kind::Fs).with_target(
+            f.clone(),
+            Fingerprint::File {
+                size: 10,
+                mtime: 100,
+                file_id: 1,
+                hash: Some("a".repeat(64)),
+            },
+            RestoreAction::WriteFile {
+                from: PreImage::Blob("b".repeat(64)),
+            },
+            Class::Exact,
+            None,
+            None,
+        );
+        let sources: [&dyn ChangeSource; 1] = [&fs_src];
+        let restorers: [&dyn Restorer; 1] = [&fs_rest];
+        let plan = build_plan_with_clock(&cp, &sources, &restorers, &Scope::default(), &FixedClock(100)).unwrap();
+
+        // Simulate locking the file after preview: hashing fails (`hash: None`) AND Restart Manager
+        // reports the holder. Even without `--force`, apply_plan must report the holder instead of
+        // misleading post-preview drift.
+        fs_rest.set_fingerprint(
+            &f,
+            Fingerprint::File {
+                size: 10,
+                mtime: 100,
+                file_id: 1,
+                hash: None,
+            },
+        );
+        fs_rest.set_apply_block(&f, "file in use by powershell.exe (PID 1234)");
+
+        let store = MemStore::new();
+        let reports = apply_plan(&plan, &restorers, &store, &Scope::default()).unwrap();
+        assert_eq!(
+            reports[0].outcome,
+            StepOutcome::Refused("file in use by powershell.exe (PID 1234)".to_string())
+        );
+        assert!(fs_rest.applied().is_empty());
     }
 
     trait StepExt {
