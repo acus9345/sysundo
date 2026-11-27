@@ -1,7 +1,9 @@
-//! Bounds-checked binary payload parsers for Windows kernel ETW providers:
+//! Bounds-checked binary payload parsers for Windows 10/11 kernel ETW providers:
 //! - `Microsoft-Windows-Kernel-Process` (`{22FB2CD6-0E7B-422B-A0C7-2FAD1FD0E716}`)
 //! - `Microsoft-Windows-Kernel-File` (`{EDD08927-9CC4-4E65-B970-C2560FB5C289}`)
 //! - `Microsoft-Windows-Kernel-Registry` (`{70EB4F03-C1DE-4F73-A051-33D13D5413BD}`)
+//!
+//! Layouts are verified directly against Windows 11 `Get-WinEvent -ListProvider` schemas.
 use crate::events::EtwEvent;
 use crate::normalize::{parse_nt_registry_path, VolumeMap};
 use std::collections::HashMap;
@@ -64,7 +66,7 @@ impl EtwDecoder {
                 self.decode_process(event_id, version, header_pid, timestamp_ms, payload)
             }
             KernelProvider::File => {
-                self.decode_file(event_id, header_pid, timestamp_ms, ptr_size, payload)
+                self.decode_file(event_id, version, header_pid, timestamp_ms, ptr_size, payload)
             }
             KernelProvider::Registry => {
                 self.decode_registry(event_id, header_pid, timestamp_ms, ptr_size, payload)
@@ -83,25 +85,42 @@ impl EtwDecoder {
         let mut cur = Cursor::new(payload);
         match event_id {
             // Event 1: ProcessStart
+            // - v0: ProcessID(u32), CreateTime(u64), ParentProcessID(u32), SessionID(u32), ImageName(UTF16Z)
+            // - v1/v2: + Flags(u32) before ImageName
+            // - v3/v4: ProcessID(u32), ProcessSequenceNumber(u64), CreateTime(u64),
+            //          ParentProcessID(u32), ParentProcessSequenceNumber(u64), SessionID(u32),
+            //          Flags(u32), ProcessTokenElevationType(u32), ProcessTokenIsElevated(u32),
+            //          MandatoryLabel(SID), ImageName(UTF16Z), ...
             1 => {
-                let pid = cur.read_u32()?;
-                let _create_time = cur.read_u64()?;
-                let parent_pid = cur.read_u32()?;
-                let _session_id = cur.read_u32()?;
-                if version >= 2 {
+                let (pid, parent_pid) = if version >= 3 {
+                    let pid = cur.read_u32()?;
+                    let _proc_seq = cur.read_u64()?;
+                    let _create_time = cur.read_u64()?;
+                    let parent_pid = cur.read_u32()?;
+                    let _parent_seq = cur.read_u64()?;
+                    let _session_id = cur.read_u32()?;
                     let _flags = cur.read_u32()?;
-                }
-                if version >= 3 {
-                    // UserSID (variable length Windows SID) precedes ImageName on v3+.
-                    let _ = cur.skip_sid();
-                }
+                    let _elev_type = cur.read_u32()?;
+                    let _is_elevated = cur.read_u32()?;
+                    cur.skip_sid()?;
+                    (pid, parent_pid)
+                } else {
+                    let pid = cur.read_u32()?;
+                    let _create_time = cur.read_u64()?;
+                    let parent_pid = cur.read_u32()?;
+                    let _session_id = cur.read_u32()?;
+                    if version >= 1 {
+                        let _flags = cur.read_u32()?;
+                    }
+                    (pid, parent_pid)
+                };
                 let image = cur
                     .read_utf16_nul()
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| format!("pid:{pid}"));
                 Some(EtwEvent::ProcessStart { pid, parent_pid, image, timestamp_ms })
             }
-            // Event 2: ProcessStop
+            // Event 2: ProcessStop (v0/v1/v2 all start with ProcessID(u32))
             2 => {
                 let pid = cur.read_u32().unwrap_or(header_pid);
                 Some(EtwEvent::ProcessStop { pid, timestamp_ms })
@@ -113,6 +132,7 @@ impl EtwDecoder {
     fn decode_file(
         &mut self,
         event_id: u16,
+        version: u8,
         header_pid: u32,
         timestamp_ms: u128,
         ptr_size: usize,
@@ -120,8 +140,8 @@ impl EtwDecoder {
     ) -> Option<EtwEvent> {
         let mut cur = Cursor::new(payload);
         match event_id {
-            // 10 = NameCreate, 32 = NameRundown
-            10 | 32 => {
+            // 10 = NameCreate
+            10 => {
                 let file_key = cur.read_ptr(ptr_size)?;
                 let raw_name = cur.read_utf16_nul()?;
                 if let Some(path) = self.volumes.translate_nt_path(&raw_name) {
@@ -136,10 +156,18 @@ impl EtwDecoder {
                 None
             }
             // 12 = Create, 30 = CreateNewFile
+            // - v0: Irp(ptr), ThreadId(ptr), FileObject(ptr), CreateOptions(u32), CreateAttributes(u32), ShareAccess(u32), FileName(UTF16Z)
+            // - v1: Irp(ptr), FileObject(ptr), IssuingThreadId(u32), CreateOptions(u32), CreateAttributes(u32), ShareAccess(u32), FileName(UTF16Z)
             12 | 30 => {
                 let _irp = cur.read_ptr(ptr_size)?;
-                let file_object = cur.read_ptr(ptr_size)?;
-                let _thread_id = cur.read_u32()?;
+                let file_object = if version == 0 {
+                    let _thread_id = cur.read_ptr(ptr_size)?;
+                    cur.read_ptr(ptr_size)?
+                } else {
+                    let fo = cur.read_ptr(ptr_size)?;
+                    let _issuing_thread_id = cur.read_u32()?;
+                    fo
+                };
                 let _create_options = cur.read_u32()?;
                 let _create_attributes = cur.read_u32()?;
                 let _share_access = cur.read_u32()?;
@@ -153,16 +181,28 @@ impl EtwDecoder {
                 }
             }
             // 14 = Close
+            // - v0: Irp(ptr), ThreadId(ptr), FileObject(ptr), FileKey(ptr)
+            // - v1: Irp(ptr), FileObject(ptr), FileKey(ptr), IssuingThreadId(u32)
             14 => {
                 let _irp = cur.read_ptr(ptr_size)?;
-                let file_object = cur.read_ptr(ptr_size)?;
+                let file_object = if version == 0 {
+                    let _thread_id = cur.read_ptr(ptr_size)?;
+                    cur.read_ptr(ptr_size)?
+                } else {
+                    cur.read_ptr(ptr_size)?
+                };
                 self.file_objects.remove(&file_object);
                 None
             }
             // 16 = Write
+            // - v0: ByteOffset(u64), Irp(ptr), ThreadId(ptr), FileObject(ptr), FileKey(ptr), ...
+            // - v1: ByteOffset(u64), Irp(ptr), FileObject(ptr), FileKey(ptr), IssuingThreadId(u32), ...
             16 => {
                 let _offset = cur.read_u64()?;
                 let _irp = cur.read_ptr(ptr_size)?;
+                if version == 0 {
+                    let _thread_id = cur.read_ptr(ptr_size)?;
+                }
                 let file_object = cur.read_ptr(ptr_size)?;
                 let file_key = cur.read_ptr(ptr_size).unwrap_or(0);
                 let path = self
@@ -173,13 +213,10 @@ impl EtwDecoder {
                 Some(EtwEvent::FileWrite { pid: header_pid, path, timestamp_ms })
             }
             // 26 = DeletePath
+            // - v0: Irp(ptr), ThreadId(ptr), FileObject(ptr), FileKey(ptr), ExtraInformation(ptr), InfoClass(u32), FilePath(UTF16Z)
+            // - v1: Irp(ptr), FileObject(ptr), FileKey(ptr), ExtraInformation(ptr), IssuingThreadId(u32), InfoClass(u32), FilePath(UTF16Z)
             26 => {
-                let _irp = cur.read_ptr(ptr_size)?;
-                let _thread_id = cur.read_u32()?;
-                let file_object = cur.read_ptr(ptr_size)?;
-                let file_key = cur.read_ptr(ptr_size)?;
-                let _extra = cur.read_ptr(ptr_size)?;
-                let _info_class = cur.read_u32()?;
+                let (file_object, file_key) = read_file_path_event_header(&mut cur, version, ptr_size)?;
                 let path = cur
                     .read_utf16_nul()
                     .and_then(|raw| self.volumes.translate_nt_path(&raw))
@@ -187,14 +224,9 @@ impl EtwDecoder {
                     .or_else(|| self.file_objects.get(&file_key).cloned())?;
                 Some(EtwEvent::FileDelete { pid: header_pid, path, timestamp_ms })
             }
-            // 27 = RenamePath, 28 = SetLinkPath
+            // 27 = RenamePath, 28 = SetLinkPath (same v0/v1 header layout as Event 26)
             27 | 28 => {
-                let _irp = cur.read_ptr(ptr_size)?;
-                let _thread_id = cur.read_u32()?;
-                let file_object = cur.read_ptr(ptr_size)?;
-                let file_key = cur.read_ptr(ptr_size)?;
-                let _extra = cur.read_ptr(ptr_size)?;
-                let _info_class = cur.read_u32()?;
+                let (file_object, file_key) = read_file_path_event_header(&mut cur, version, ptr_size)?;
                 let new_raw = cur.read_utf16_nul()?;
                 let to = self.volumes.translate_nt_path(&new_raw)?;
                 let from = self
@@ -206,6 +238,7 @@ impl EtwDecoder {
                 self.insert_file_object(file_object, to.clone());
                 Some(EtwEvent::FileRename { pid: header_pid, from, to, timestamp_ms })
             }
+            // Note: Event 32 is QuerySecurity (read-only), intentionally ignored.
             _ => None,
         }
     }
@@ -248,14 +281,15 @@ impl EtwDecoder {
                 }
                 None
             }
-            // 3 = DeleteKey
+            // 3 = DeleteKey: KeyObject(ptr), Status(u32), KeyName(UTF16Z)
             3 => {
                 let key_object = cur.read_ptr(ptr_size)?;
                 let status = cur.read_u32()?;
+                let key_name = cur.read_utf16_nul().unwrap_or_default();
                 if status != 0 {
                     return None;
                 }
-                let full = self.key_objects.get(&key_object)?.clone();
+                let full = self.resolve_key_object(key_object, &key_name)?;
                 let parsed = parse_nt_registry_path(&full)?;
                 Some(EtwEvent::RegKeyDelete {
                     pid: header_pid,
@@ -307,8 +341,8 @@ impl EtwDecoder {
                     timestamp_ms,
                 })
             }
-            // 12 = CloseKey
-            12 => {
+            // 13 = CloseKey (Event 12 is FlushKey and must NOT evict `key_objects`)
+            13 => {
                 let key_object = cur.read_ptr(ptr_size)?;
                 self.key_objects.remove(&key_object);
                 None
@@ -322,7 +356,6 @@ impl EtwDecoder {
             return;
         }
         if self.file_objects.len() >= MAX_FILE_OBJECTS && !self.file_objects.contains_key(&key) {
-            // Simple bounded clear to avoid unbounded growth under extreme churn.
             self.file_objects.clear();
         }
         self.file_objects.insert(key, path);
@@ -367,6 +400,29 @@ impl EtwDecoder {
             return Some(key_name.to_string());
         }
         None
+    }
+}
+
+fn read_file_path_event_header(
+    cur: &mut Cursor<'_>,
+    version: u8,
+    ptr_size: usize,
+) -> Option<(u64, u64)> {
+    let _irp = cur.read_ptr(ptr_size)?;
+    if version == 0 {
+        let _thread_id = cur.read_ptr(ptr_size)?;
+        let file_object = cur.read_ptr(ptr_size)?;
+        let file_key = cur.read_ptr(ptr_size)?;
+        let _extra = cur.read_ptr(ptr_size)?;
+        let _info_class = cur.read_u32()?;
+        Some((file_object, file_key))
+    } else {
+        let file_object = cur.read_ptr(ptr_size)?;
+        let file_key = cur.read_ptr(ptr_size)?;
+        let _extra = cur.read_ptr(ptr_size)?;
+        let _issuing_thread_id = cur.read_u32()?;
+        let _info_class = cur.read_u32()?;
+        Some((file_object, file_key))
     }
 }
 
@@ -449,57 +505,102 @@ mod tests {
     }
 
     #[test]
-    fn decodes_process_start_v3_with_sid() {
+    fn decodes_process_start_v3_and_v4_windows11_layout() {
         let mut dec = EtwDecoder::new(VolumeMap::default());
         let mut payload = Vec::new();
         payload.extend_from_slice(&1234u32.to_le_bytes()); // ProcessID
-        payload.extend_from_slice(&0u64.to_le_bytes()); // CreateTime
+        payload.extend_from_slice(&999_001u64.to_le_bytes()); // ProcessSequenceNumber
+        payload.extend_from_slice(&133_000_000_000u64.to_le_bytes()); // CreateTime
         payload.extend_from_slice(&900u32.to_le_bytes()); // ParentProcessID
+        payload.extend_from_slice(&888_001u64.to_le_bytes()); // ParentProcessSequenceNumber
         payload.extend_from_slice(&1u32.to_le_bytes()); // SessionID
-        payload.extend_from_slice(&0u32.to_le_bytes()); // Flags (v2+)
-        // Minimal SID: revision=1, sub_auth_count=1, authority=[0;6], sub_auth=18
-        payload.extend_from_slice(&[1, 1, 0, 0, 0, 0, 0, 5]);
-        payload.extend_from_slice(&18u32.to_le_bytes());
+        payload.extend_from_slice(&0u32.to_le_bytes()); // Flags
+        payload.extend_from_slice(&2u32.to_le_bytes()); // ProcessTokenElevationType
+        payload.extend_from_slice(&0u32.to_le_bytes()); // ProcessTokenIsElevated
+        // MandatoryLabel SID: S-1-16-8192 (Medium Integrity)
+        payload.extend_from_slice(&[1, 1, 0, 0, 0, 0, 0, 16]);
+        payload.extend_from_slice(&8192u32.to_le_bytes());
         push_utf16z(&mut payload, r"\Device\HarddiskVolume3\Tools\claude.exe");
 
-        let ev = dec
-            .decode(KernelProvider::Process, 1, 3, 900, 555, 8, &payload)
-            .expect("decoded");
+        for ver in [3u8, 4u8] {
+            let ev = dec
+                .decode(KernelProvider::Process, 1, ver, 900, 555, 8, &payload)
+                .expect("decoded v3/v4");
+            assert_eq!(
+                ev,
+                EtwEvent::ProcessStart {
+                    pid: 1234,
+                    parent_pid: 900,
+                    image: r"\Device\HarddiskVolume3\Tools\claude.exe".to_string(),
+                    timestamp_ms: 555,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn decodes_process_start_v0_and_v1() {
+        let mut dec = EtwDecoder::new(VolumeMap::default());
+
+        let mut v0 = Vec::new();
+        v0.extend_from_slice(&50u32.to_le_bytes()); // ProcessID
+        v0.extend_from_slice(&0u64.to_le_bytes()); // CreateTime
+        v0.extend_from_slice(&4u32.to_le_bytes()); // ParentProcessID
+        v0.extend_from_slice(&1u32.to_le_bytes()); // SessionID
+        push_utf16z(&mut v0, "tool.exe");
         assert_eq!(
-            ev,
-            EtwEvent::ProcessStart {
-                pid: 1234,
-                parent_pid: 900,
-                image: r"\Device\HarddiskVolume3\Tools\claude.exe".to_string(),
-                timestamp_ms: 555,
-            }
+            dec.decode(KernelProvider::Process, 1, 0, 4, 10, 8, &v0),
+            Some(EtwEvent::ProcessStart {
+                pid: 50,
+                parent_pid: 4,
+                image: "tool.exe".to_string(),
+                timestamp_ms: 10,
+            })
+        );
+
+        let mut v1 = Vec::new();
+        v1.extend_from_slice(&51u32.to_le_bytes());
+        v1.extend_from_slice(&0u64.to_le_bytes());
+        v1.extend_from_slice(&50u32.to_le_bytes());
+        v1.extend_from_slice(&1u32.to_le_bytes());
+        v1.extend_from_slice(&0x10u32.to_le_bytes()); // Flags
+        push_utf16z(&mut v1, "child.exe");
+        assert_eq!(
+            dec.decode(KernelProvider::Process, 1, 1, 50, 20, 8, &v1),
+            Some(EtwEvent::ProcessStart {
+                pid: 51,
+                parent_pid: 50,
+                image: "child.exe".to_string(),
+                timestamp_ms: 20,
+            })
         );
     }
 
     #[test]
-    fn decodes_file_create_then_write_via_file_object_cache() {
+    fn decodes_file_v1_create_write_rename_and_ignores_query_security() {
         let volumes = VolumeMap::from_pairs([(r"\Device\HarddiskVolume3", "C:")]);
         let mut dec = EtwDecoder::new(volumes);
 
-        // Event 12 (Create): caches FileObject 0xCAFE -> C:\work\file.txt
+        // Event 12 v1 (Create): caches FileObject 0xCAFE -> C:\work\file.txt
         let mut create = Vec::new();
         create.extend_from_slice(&0x1000u64.to_le_bytes()); // Irp
         create.extend_from_slice(&0xCAFEu64.to_le_bytes()); // FileObject
-        create.extend_from_slice(&7u32.to_le_bytes()); // ThreadId
+        create.extend_from_slice(&7u32.to_le_bytes()); // IssuingThreadId
         create.extend_from_slice(&0u32.to_le_bytes()); // CreateOptions
         create.extend_from_slice(&0u32.to_le_bytes()); // CreateAttributes
         create.extend_from_slice(&0u32.to_le_bytes()); // ShareAccess
         push_utf16z(&mut create, r"\Device\HarddiskVolume3\work\file.txt");
-        assert!(dec.decode(KernelProvider::File, 12, 0, 42, 100, 8, &create).is_none());
+        assert!(dec.decode(KernelProvider::File, 12, 1, 42, 100, 8, &create).is_none());
 
-        // Event 16 (Write): resolves FileObject 0xCAFE -> FileWrite
+        // Event 16 v1 (Write): resolves FileObject 0xCAFE -> FileWrite
         let mut write = Vec::new();
         write.extend_from_slice(&0u64.to_le_bytes()); // ByteOffset
         write.extend_from_slice(&0x1001u64.to_le_bytes()); // Irp
         write.extend_from_slice(&0xCAFEu64.to_le_bytes()); // FileObject
         write.extend_from_slice(&0u64.to_le_bytes()); // FileKey
+        write.extend_from_slice(&7u32.to_le_bytes()); // IssuingThreadId
         let ev = dec
-            .decode(KernelProvider::File, 16, 0, 42, 105, 8, &write)
+            .decode(KernelProvider::File, 16, 1, 42, 105, 8, &write)
             .expect("write decoded");
         assert_eq!(
             ev,
@@ -509,10 +610,42 @@ mod tests {
                 timestamp_ms: 105,
             }
         );
+
+        // Event 27 v1 (RenamePath): IssuingThreadId comes AFTER FileObject/FileKey/ExtraInfo
+        let mut rename = Vec::new();
+        rename.extend_from_slice(&0x1002u64.to_le_bytes()); // Irp
+        rename.extend_from_slice(&0xCAFEu64.to_le_bytes()); // FileObject
+        rename.extend_from_slice(&0xDEADu64.to_le_bytes()); // FileKey
+        rename.extend_from_slice(&0u64.to_le_bytes()); // ExtraInformation
+        rename.extend_from_slice(&7u32.to_le_bytes()); // IssuingThreadId
+        rename.extend_from_slice(&10u32.to_le_bytes()); // InfoClass
+        push_utf16z(&mut rename, r"\Device\HarddiskVolume3\work\renamed.txt");
+        let ren_ev = dec
+            .decode(KernelProvider::File, 27, 1, 42, 110, 8, &rename)
+            .expect("rename decoded");
+        assert_eq!(
+            ren_ev,
+            EtwEvent::FileRename {
+                pid: 42,
+                from: PathBuf::from(r"C:\work\file.txt"),
+                to: PathBuf::from(r"C:\work\renamed.txt"),
+                timestamp_ms: 110,
+            }
+        );
+
+        // Event 32 (QuerySecurity) must be ignored (not treated as NameRundown).
+        let mut qsec = Vec::new();
+        qsec.extend_from_slice(&0x1003u64.to_le_bytes());
+        qsec.extend_from_slice(&0xCAFEu64.to_le_bytes());
+        qsec.extend_from_slice(&0xDEADu64.to_le_bytes());
+        qsec.extend_from_slice(&0u64.to_le_bytes());
+        qsec.extend_from_slice(&7u32.to_le_bytes());
+        qsec.extend_from_slice(&0u32.to_le_bytes());
+        assert!(dec.decode(KernelProvider::File, 32, 1, 42, 115, 8, &qsec).is_none());
     }
 
     #[test]
-    fn decodes_registry_open_and_set_value() {
+    fn decodes_registry_open_flush_close_and_delete_key_name_fallback() {
         let mut dec = EtwDecoder::new(VolumeMap::default());
 
         // Event 2 (OpenKey): caches KeyObject 0xBEEF
@@ -524,6 +657,13 @@ mod tests {
         push_utf16z(&mut open, r"\REGISTRY\USER\S-1-5-21-100-1001\Software");
         push_utf16z(&mut open, "DemoApp");
         assert!(dec.decode(KernelProvider::Registry, 2, 0, 77, 200, 8, &open).is_none());
+
+        // Event 12 (FlushKey) must NOT evict KeyObject 0xBEEF.
+        let mut flush = Vec::new();
+        flush.extend_from_slice(&0xBEEFu64.to_le_bytes());
+        flush.extend_from_slice(&0u32.to_le_bytes());
+        push_utf16z(&mut flush, "");
+        assert!(dec.decode(KernelProvider::Registry, 12, 0, 77, 205, 8, &flush).is_none());
 
         // Event 5 (SetValueKey): resolves 0xBEEF -> RegValueSet
         let mut setv = Vec::new();
@@ -545,6 +685,33 @@ mod tests {
                 value_name: "Color".to_string(),
                 user_sid: Some("S-1-5-21-100-1001".to_string()),
                 timestamp_ms: 210,
+            }
+        );
+
+        // Event 13 (CloseKey) evicts KeyObject 0xBEEF.
+        let mut close = Vec::new();
+        close.extend_from_slice(&0xBEEFu64.to_le_bytes());
+        close.extend_from_slice(&0u32.to_le_bytes());
+        push_utf16z(&mut close, "");
+        assert!(dec.decode(KernelProvider::Registry, 13, 0, 77, 215, 8, &close).is_none());
+        assert!(dec.decode(KernelProvider::Registry, 5, 0, 77, 216, 8, &setv).is_none());
+
+        // Event 3 (DeleteKey) with uncached KeyObject falls back to KeyName field.
+        let mut delk = Vec::new();
+        delk.extend_from_slice(&0xF00Du64.to_le_bytes()); // uncached KeyObject
+        delk.extend_from_slice(&0u32.to_le_bytes()); // Status = 0
+        push_utf16z(&mut delk, r"\REGISTRY\MACHINE\SOFTWARE\Vendor\Removed");
+        let del_ev = dec
+            .decode(KernelProvider::Registry, 3, 0, 77, 220, 8, &delk)
+            .expect("delete key decoded via KeyName fallback");
+        assert_eq!(
+            del_ev,
+            EtwEvent::RegKeyDelete {
+                pid: 77,
+                hive: Hive::HklmSoftware,
+                key: r"Vendor\Removed".to_string(),
+                user_sid: None,
+                timestamp_ms: 220,
             }
         );
     }

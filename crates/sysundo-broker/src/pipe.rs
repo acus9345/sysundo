@@ -105,6 +105,9 @@ impl PipeServer {
                     if connected == 0 {
                         let err = std::io::Error::last_os_error();
                         if err.raw_os_error() != Some(ERROR_PIPE_CONNECTED as i32) {
+                            // Keep a live pipe instance open so the pipe name never hits 0
+                            // instances (eliminates any transient pipe-squatting window).
+                            next_pipe = Some(pipe);
                             continue;
                         }
                     }
@@ -113,6 +116,12 @@ impl PipeServer {
                         // SAFETY: Valid connected pipe handle.
                         unsafe { DisconnectNamedPipe(pipe.raw()) };
                         break;
+                    }
+
+                    // Pre-create the next listening instance BEFORE handing off or disconnecting
+                    // `pipe` so at least one server instance is always open.
+                    if let Ok(fresh) = create_pipe_instance(&config.pipe_name, &sddl, false) {
+                        next_pipe = Some(fresh);
                     }
 
                     let current = active_clients.fetch_add(1, Ordering::AcqRel);
