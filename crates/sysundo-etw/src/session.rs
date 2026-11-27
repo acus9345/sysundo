@@ -53,7 +53,9 @@ const GUID_KERNEL_REGISTRY: GUID = GUID {
 
 const KEYWORD_PROCESS: u64 = 0x10;
 const KEYWORD_FILE: u64 = 0x1FB0;
-const KEYWORD_REGISTRY: u64 = 0x1FFF;
+/// `CloseKey (0x0001) | SetValueKey (0x0100) | DeleteValueKey (0x0200)
+/// | CreateKey (0x1000) | OpenKey (0x2000) | DeleteKey (0x4000)`
+const KEYWORD_REGISTRY: u64 = 0x7301;
 
 /// Enumerate currently running processes via `CreateToolhelp32Snapshot` so the attribution
 /// tracker knows parent-child relationships that existed before the ETW session started.

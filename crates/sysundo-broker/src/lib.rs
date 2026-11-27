@@ -19,20 +19,21 @@ pub mod service;
 
 pub use backend::{BackendStatus, DiffArea, SnapshotBackend, StubSnapshotBackend};
 pub use framing::{read_message, write_message, FrameError};
-pub use handler::{handle_request, BrokerState, CallerContext};
+pub use handler::{handle_request, BrokerState, CallerContext, DEFAULT_CHECKPOINTS_FILE};
 pub use hive::{decode_reg_value, DEFAULT_HIVE_STAGING_DIR};
 #[cfg(windows)]
 pub use pipe::{BrokerClient, PipeServer, PipeServerConfig, SnapshotFileMeta};
 #[cfg(windows)]
 pub use snap_backend::{SnapBackend, UnavailableBackend, default_backend};
 pub use security::{
-    build_admin_only_dir_sddl, build_pipe_dacl_sddl, is_valid_sid_string,
-    resolve_snapshot_file_path, SessionPolicy,
+    build_admin_only_dir_sddl, build_pipe_dacl_sddl, is_admin_or_system_sid, is_valid_sid_string,
+    normalize_reg_key_strict, resolve_snapshot_file_path, verify_final_path_and_denylist,
+    SessionPolicy, BROKER_BIN_SDDL,
 };
 #[cfg(windows)]
 pub use service::{
-    install, run, set_service_backend_factory, start_foreground, uninstall, SERVICE_DISPLAY_NAME,
-    SERVICE_NAME,
+    install, run, set_service_backend_factory, start_foreground, uninstall, DEFAULT_BIN_DIR,
+    INSTALLED_BROKER_EXE, SERVICE_DISPLAY_NAME, SERVICE_NAME,
 };
 
 #[cfg(all(test, windows))]
@@ -278,17 +279,28 @@ mod tests {
             .unwrap_err();
         assert!(trav.contains("invalid path"), "expected traversal refusal, got: {trav}");
 
-        // 7. Denied registry key refused on ReadSnapshotKey
-        match client
-            .request(&Request::ReadSnapshotKey {
-                snapshot: "snap-owned-1".to_string(),
-                hive: Hive::Hkcu,
-                key: r"Software\Microsoft\Windows\CurrentVersion\Internet Settings".to_string(),
-            })
-            .unwrap()
-        {
-            Response::Error(msg) => assert!(msg.contains("ADR-006"), "got: {msg}"),
-            other => panic!("expected denied error for Internet Settings, got: {other:?}"),
+        // 6b. Directory open on ReadSnapshotFile is refused (CR #3)
+        let dir_err = client
+            .read_snapshot_file("snap-owned-1", PathBuf::from(r"C:\Users\TestUser"))
+            .unwrap_err();
+        assert!(dir_err.contains("directory"), "expected directory refusal, got: {dir_err}");
+
+        // 7. Denied registry key refused on ReadSnapshotKey (including leading/double backslash)
+        for bad_key in [
+            r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+            r"\Software\Microsoft\\Windows\CurrentVersion\Internet Settings",
+        ] {
+            match client
+                .request(&Request::ReadSnapshotKey {
+                    snapshot: "snap-owned-1".to_string(),
+                    hive: Hive::Hkcu,
+                    key: bad_key.to_string(),
+                })
+                .unwrap()
+            {
+                Response::Error(msg) => assert!(msg.contains("ADR-006"), "key={bad_key} got: {msg}"),
+                other => panic!("expected denied error for {bad_key}, got: {other:?}"),
+            }
         }
 
         // 8. Status & DeleteSnapshot

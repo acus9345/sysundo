@@ -2,7 +2,8 @@
 use crate::backend::SnapshotBackend;
 use crate::framing::write_message;
 use crate::hive::DEFAULT_HIVE_STAGING_DIR;
-use crate::security::resolve_snapshot_file_path;
+use crate::security::{normalize_reg_key_strict, resolve_snapshot_file_path};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -10,22 +11,34 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use sysundo_core::denylist;
-use sysundo_core::model::{
-    Actor, Attribution, Checkpoint, Hive, Id, SnapshotRef, Target, Tier,
-};
-use sysundo_core::protocol::{
-    BrokerStatus, Request, Response, CHUNK_BYTES, PROTOCOL_VERSION,
-};
+use sysundo_core::model::{Actor, Attribution, Checkpoint, Hive, Id, SnapshotRef, Target, Tier};
+use sysundo_core::protocol::{BrokerStatus, Request, Response, CHUNK_BYTES, PROTOCOL_VERSION};
 use sysundo_core::retention::{
-    MAX_OWN_SNAPSHOTS, MAX_PRE_IMAGE_BYTES, MIN_SNAPSHOT_INTERVAL_SECS,
+    MAX_AGE_DAYS, MAX_OWN_SNAPSHOTS, MAX_PRE_IMAGE_BYTES, MIN_SNAPSHOT_INTERVAL_SECS,
 };
 use sysundo_etw::EtwController;
+
+/// Default admin-only checkpoint metadata store path (survives broker restarts/reboots).
+pub const DEFAULT_CHECKPOINTS_FILE: &str = r"C:\ProgramData\sysundo\checkpoints.json";
+
+/// Maximum broker checkpoints retained in memory and on disk.
+pub const MAX_PERSISTED_CHECKPOINTS: usize = 64;
+
+const CHECKPOINT_STORE_VERSION: u32 = 1;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PersistedCheckpoints {
+    version: u32,
+    checkpoints: Vec<Checkpoint>,
+}
 
 /// Shared state owned by the broker process across all pipe client connections.
 pub struct BrokerState {
     backend: Arc<dyn SnapshotBackend>,
     etw: Arc<Mutex<EtwController>>,
     checkpoints: Mutex<HashMap<Id, Checkpoint>>,
+    checkpoints_file: Option<(PathBuf, bool)>,
+    max_checkpoints: usize,
     staging_dir: PathBuf,
     restrict_staging_acl: bool,
     max_pre_image_bytes: u64,
@@ -38,11 +51,37 @@ impl BrokerState {
             backend,
             etw,
             checkpoints: Mutex::new(HashMap::new()),
+            checkpoints_file: None,
+            max_checkpoints: MAX_PERSISTED_CHECKPOINTS,
             staging_dir: PathBuf::from(DEFAULT_HIVE_STAGING_DIR),
             restrict_staging_acl: true,
             max_pre_image_bytes: MAX_PRE_IMAGE_BYTES,
             next_seq: AtomicU64::new(1),
         }
+    }
+
+    /// Enable crash-safe persisted checkpoint metadata at `path` (loading any existing valid
+    /// checkpoints immediately and applying retention pruning).
+    pub fn with_checkpoints_file(mut self, path: PathBuf, restrict_acl: bool) -> Result<Self, String> {
+        let now_ms = now_unix_ms();
+        if let Some(loaded) = load_checkpoints_file(&path, restrict_acl)? {
+            let mut map = self
+                .checkpoints
+                .lock()
+                .map_err(|_| "checkpoint map lock poisoned".to_string())?;
+            for cp in loaded {
+                map.insert(cp.id.clone(), cp);
+            }
+            prune_checkpoints_map(&mut map, now_ms, self.max_checkpoints);
+        }
+        self.checkpoints_file = Some((path, restrict_acl));
+        Ok(self)
+    }
+
+    /// Override maximum persisted checkpoints retained (used by retention tests).
+    pub fn with_max_checkpoints(mut self, max_checkpoints: usize) -> Self {
+        self.max_checkpoints = max_checkpoints.max(1);
+        self
     }
 
     /// Override hive staging directory (used in tests so they never write to `C:\ProgramData`).
@@ -68,6 +107,15 @@ impl BrokerState {
     fn next_checkpoint_id(&self, now_ms: u128) -> Id {
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         format!("{now_ms}-{}-{seq}", std::process::id())
+    }
+
+    fn persist_checkpoints_locked(&self, map: &HashMap<Id, Checkpoint>) -> Result<(), String> {
+        let Some((path, restrict_acl)) = &self.checkpoints_file else {
+            return Ok(());
+        };
+        let mut list: Vec<Checkpoint> = map.values().cloned().collect();
+        list.sort_by_key(|c| c.at_ms);
+        save_checkpoints_file(path, &list, *restrict_acl)
     }
 }
 
@@ -184,6 +232,219 @@ fn now_unix_ms() -> u128 {
         .unwrap_or(0)
 }
 
+fn prune_checkpoints_map(
+    map: &mut HashMap<Id, Checkpoint>,
+    now_ms: u128,
+    max_checkpoints: usize,
+) {
+    let max_age_ms = u128::from(MAX_AGE_DAYS) * 24 * 60 * 60 * 1_000;
+    map.retain(|_, cp| now_ms.saturating_sub(cp.at_ms) <= max_age_ms);
+    if map.len() > max_checkpoints {
+        let mut by_age: Vec<(u128, Id)> =
+            map.values().map(|cp| (cp.at_ms, cp.id.clone())).collect();
+        by_age.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let drop_count = map.len() - max_checkpoints;
+        for (_, id) in by_age.into_iter().take(drop_count) {
+            map.remove(&id);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn load_checkpoints_file(path: &Path, restrict_acl: bool) -> Result<Option<Vec<Checkpoint>>, String> {
+    use crate::security::{verify_handle_owner_is_admin, OwnedHandle};
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::FromRawHandle;
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::{
+        ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_READ, OPEN_EXISTING, READ_CONTROL,
+        SYNCHRONIZE,
+    };
+
+    let path_w: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    // SAFETY: `path_w` is NUL-terminated.
+    let handle = unsafe {
+        CreateFileW(
+            path_w.as_ptr(),
+            FILE_READ_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
+            FILE_SHARE_READ,
+            null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+        let err = std::io::Error::last_os_error();
+        let code = err.raw_os_error().unwrap_or(0) as u32;
+        if code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND {
+            return Ok(None);
+        }
+        return Err(format!("open checkpoints file {}: {err}", path.display()));
+    }
+    let owned = OwnedHandle::new(handle)?;
+    // SAFETY: Plain Win32 struct.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: Valid handle.
+    if unsafe { GetFileInformationByHandle(owned.raw(), &mut info) } == 0 {
+        return Err(format!(
+            "GetFileInformationByHandle({}): {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(format!("refused: checkpoints file {} is a reparse point", path.display()));
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+        return Err(format!("refused: checkpoints file {} is a directory", path.display()));
+    }
+    if restrict_acl {
+        verify_handle_owner_is_admin(owned.raw(), path)?;
+    }
+
+    let raw = owned.raw();
+    std::mem::forget(owned);
+    // SAFETY: `raw` is an exclusively owned valid handle.
+    let mut file = unsafe { std::fs::File::from_raw_handle(raw) };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|e| format!("read checkpoints file {}: {e}", path.display()))?;
+
+    let parsed: PersistedCheckpoints = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("parse checkpoints file {}: {e}", path.display()))?;
+    if parsed.version != CHECKPOINT_STORE_VERSION {
+        return Err(format!(
+            "unsupported checkpoints file version {} (expected {CHECKPOINT_STORE_VERSION})",
+            parsed.version
+        ));
+    }
+    Ok(Some(parsed.checkpoints))
+}
+
+#[cfg(not(windows))]
+fn load_checkpoints_file(path: &Path, _restrict_acl: bool) -> Result<Option<Vec<Checkpoint>>, String> {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("read checkpoints file {}: {e}", path.display())),
+    };
+    let parsed: PersistedCheckpoints = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("parse checkpoints file {}: {e}", path.display()))?;
+    Ok(Some(parsed.checkpoints))
+}
+
+#[cfg(windows)]
+fn save_checkpoints_file(
+    path: &Path,
+    checkpoints: &[Checkpoint],
+    restrict_acl: bool,
+) -> Result<(), String> {
+    use crate::security::{
+        build_admin_only_dir_sddl, create_secure_dir, OwnedHandle, SecurityDescriptorGuard,
+    };
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::FromRawHandle;
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, MoveFileExW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_GENERIC_WRITE, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            create_secure_dir(parent, restrict_acl)?;
+        }
+    }
+
+    let payload = serde_json::to_vec(&PersistedCheckpoints {
+        version: CHECKPOINT_STORE_VERSION,
+        checkpoints: checkpoints.to_vec(),
+    })
+    .map_err(|e| format!("serialize checkpoints: {e}"))?;
+
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("checkpoints.json");
+    let tmp_path = path.with_file_name(format!(".{fname}.tmp.{}.{seq}", std::process::id()));
+
+    let sd = if restrict_acl {
+        Some(SecurityDescriptorGuard::from_sddl(build_admin_only_dir_sddl())?)
+    } else {
+        None
+    };
+    let sa = sd.as_ref().map(|g| g.security_attributes());
+    let tmp_w: Vec<u16> = tmp_path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    // SAFETY: `tmp_w` is NUL-terminated; `sa` points to live `sd` if present.
+    let handle = unsafe {
+        CreateFileW(
+            tmp_w.as_ptr(),
+            FILE_GENERIC_WRITE,
+            0,
+            sa.as_ref().map_or(null(), |s| s as *const _),
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+            null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+        return Err(format!(
+            "create temp checkpoints file {}: {}",
+            tmp_path.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    let owned = OwnedHandle::new(handle)?;
+    let raw = owned.raw();
+    std::mem::forget(owned);
+    {
+        // SAFETY: `raw` is an exclusively owned valid handle.
+        let mut f = unsafe { std::fs::File::from_raw_handle(raw) };
+        if let Err(e) = f.write_all(&payload).and_then(|_| f.sync_all()) {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("write temp checkpoints file {}: {e}", tmp_path.display()));
+        }
+    }
+
+    let dst_w: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    // SAFETY: Both pointers are NUL-terminated UTF-16 paths.
+    let ok = unsafe {
+        MoveFileExW(
+            tmp_w.as_ptr(),
+            dst_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        let err = std::io::Error::last_os_error();
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("replace checkpoints file {}: {err}", path.display()));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn save_checkpoints_file(
+    path: &Path,
+    checkpoints: &[Checkpoint],
+    _restrict_acl: bool,
+) -> Result<(), String> {
+    let payload = serde_json::to_vec(&PersistedCheckpoints {
+        version: CHECKPOINT_STORE_VERSION,
+        checkpoints: checkpoints.to_vec(),
+    })
+    .map_err(|e| format!("serialize checkpoints: {e}"))?;
+    std::fs::write(path, payload).map_err(|e| format!("write checkpoints file: {e}"))
+}
+
 fn handle_checkpoint(
     state: &BrokerState,
     name: Option<String>,
@@ -237,6 +498,8 @@ fn handle_checkpoint(
             .lock()
             .map_err(|_| "checkpoint map lock poisoned".to_string())?;
         cps.insert(id, cp.clone());
+        prune_checkpoints_map(&mut cps, at_ms, state.max_checkpoints);
+        state.persist_checkpoints_locked(&cps)?;
     }
     Ok(cp)
 }
@@ -267,6 +530,7 @@ fn handle_register_actor(
     if let Ok(mut cps) = state.checkpoints.lock() {
         if let Some(cp) = cps.get_mut(checkpoint_id) {
             cp.actors.push(actor);
+            let _ = state.persist_checkpoints_locked(&cps);
         }
     }
     Ok(())
@@ -333,7 +597,9 @@ fn handle_read_snapshot_file<W: Write>(
         None => {
             return write_resp(
                 writer,
-                &Response::Error("refused: snapshot file read requires a named-pipe client context".to_string()),
+                &Response::Error(
+                    "refused: snapshot file read requires a named-pipe client context".to_string(),
+                ),
             );
         }
     };
@@ -343,14 +609,15 @@ fn handle_read_snapshot_file<W: Write>(
         Err(e) => return write_resp(writer, &Response::Error(e)),
     };
 
-    let snapshot_path = match resolve_snapshot_file_path(&snap, requested_path) {
-        Ok(p) => p,
+    let (volume_drive, snapshot_path) = match resolve_snapshot_file_path(&snap, requested_path) {
+        Ok(pair) => pair,
         Err(e) => return write_resp(writer, &Response::Error(e)),
     };
 
     let (mut file, meta) = match crate::security::open_snapshot_file_for_client(
         pipe_handle,
         &snap.device,
+        volume_drive,
         &snapshot_path,
     ) {
         Ok(pair) => pair,
@@ -421,7 +688,9 @@ fn handle_read_snapshot_key(
     hive: Hive,
     key: &str,
 ) -> Result<Vec<(String, sysundo_core::model::RegData)>, String> {
-    if let Some(reason) = denylist::reg_denied(hive, key) {
+    // CR #3: Normalize BEFORE denylist check so leading `\` or `\\` can never bypass ADR-006.
+    let norm_key = normalize_reg_key_strict(key);
+    if let Some(reason) = denylist::reg_denied(hive, &norm_key) {
         return Err(format!("denied: {reason}"));
     }
     let client_token = caller
@@ -433,8 +702,9 @@ fn handle_read_snapshot_key(
     let snapshot_hive_path = resolve_snapshot_hive_path(&snap, &hive_logical_path)?;
 
     crate::hive::read_snapshot_hive_key(
+        &snap.device,
         &snapshot_hive_path,
-        key,
+        &norm_key,
         client_token,
         &state.staging_dir,
         state.restrict_staging_acl,
@@ -511,4 +781,173 @@ fn handle_status(state: &BrokerState) -> Result<BrokerStatus, String> {
         own_snapshots,
         diff_area: backend_status.diff_area,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::BackendStatus;
+    use crate::framing::read_message;
+    use std::io::Cursor;
+    use sysundo_core::model::{Change, ChangeKind, VolumeMark};
+    use sysundo_etw::TrackerConfig;
+
+    struct SimpleBackend {
+        snap: SnapshotRef,
+    }
+
+    impl SnapshotBackend for SimpleBackend {
+        fn query_volume_marks(&self) -> Result<Vec<VolumeMark>, String> {
+            Ok(vec![VolumeMark { volume: r"C:\".into(), journal_id: 1, next_usn: 42 }])
+        }
+        fn create_snapshot_set(&self) -> Result<Vec<SnapshotRef>, String> {
+            Ok(vec![self.snap.clone()])
+        }
+        fn list_own_snapshots(&self) -> Result<Vec<SnapshotRef>, String> {
+            Ok(vec![self.snap.clone()])
+        }
+        fn delete_own_snapshot(&self, _id: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn read_usn_changes(
+            &self,
+            _marks: &[VolumeMark],
+            _snapshots: &[SnapshotRef],
+        ) -> Result<Vec<Change>, String> {
+            Ok(vec![Change {
+                target: Target::File { path: PathBuf::from(r"C:\work\persisted.txt") },
+                kind: ChangeKind::Modified,
+                attribution: Attribution::Unattributed,
+                first_ms: 1,
+                last_ms: 2,
+                drift_before_checkpoint: false,
+            }])
+        }
+        fn status(&self) -> Result<BackendStatus, String> {
+            Ok(BackendStatus::default())
+        }
+    }
+
+    #[test]
+    fn checkpoints_persist_across_broker_restart_with_bounded_retention() {
+        let dir = std::env::temp_dir().join(format!(
+            "sysundo-broker-cp-persist-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cp_file = dir.join("checkpoints.json");
+
+        let snap = SnapshotRef {
+            id: "snap-1".into(),
+            device: r"C:\fake-snap".into(),
+            volume: r"C:\".into(),
+            created_ms: now_unix_ms(),
+        };
+        let backend = Arc::new(SimpleBackend { snap });
+        let etw = Arc::new(Mutex::new(EtwController::new_offline(TrackerConfig::default())));
+
+        let state1 = BrokerState::new(backend.clone(), etw.clone())
+            .with_max_checkpoints(2)
+            .with_checkpoints_file(cp_file.clone(), false)
+            .unwrap();
+
+        let caller = CallerContext::default();
+        let mut ids = Vec::new();
+        for name in ["cp-a", "cp-b", "cp-c"] {
+            let mut wire = Vec::new();
+            handle_request(
+                &state1,
+                &caller,
+                Request::Checkpoint {
+                    name: Some(name.into()),
+                    actors: vec![],
+                    force_snapshot: false,
+                },
+                &mut wire,
+            )
+            .unwrap();
+            let resp: Response = read_message(&mut Cursor::new(wire)).unwrap().unwrap();
+            match resp {
+                Response::Checkpoint(cp) => ids.push(cp.id),
+                other => panic!("expected Checkpoint, got {other:?}"),
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+
+        // Simulate broker restart: brand new BrokerState loads `checkpoints.json`.
+        let state2 = BrokerState::new(backend, etw)
+            .with_max_checkpoints(2)
+            .with_checkpoints_file(cp_file.clone(), false)
+            .unwrap();
+
+        // Oldest checkpoint (`cp-a`) was evicted by `max_checkpoints = 2`.
+        let mut wire = Vec::new();
+        handle_request(
+            &state2,
+            &caller,
+            Request::FileChanges { checkpoint: ids[0].clone() },
+            &mut wire,
+        )
+        .unwrap();
+        assert!(matches!(
+            read_message::<_, Response>(&mut Cursor::new(wire)).unwrap().unwrap(),
+            Response::Error(msg) if msg.contains("unknown checkpoint")
+        ));
+
+        // Newest checkpoint (`cp-c`) survived restart and serves `FileChanges` cleanly!
+        let mut wire = Vec::new();
+        handle_request(
+            &state2,
+            &caller,
+            Request::FileChanges { checkpoint: ids[2].clone() },
+            &mut wire,
+        )
+        .unwrap();
+        match read_message::<_, Response>(&mut Cursor::new(wire)).unwrap().unwrap() {
+            Response::Changes(list) => assert_eq!(list.len(), 1),
+            other => panic!("expected Changes after restart, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_checkpoints_evicts_entries_older_than_max_age() {
+        let now = 1_000_000_000_000u128;
+        let old_ms = now - (u128::from(MAX_AGE_DAYS) + 1) * 24 * 60 * 60 * 1_000;
+        let mut map = HashMap::new();
+        map.insert(
+            "old".to_string(),
+            Checkpoint {
+                id: "old".into(),
+                name: None,
+                at_ms: old_ms,
+                tier: Tier::B,
+                actors: vec![],
+                marks: vec![],
+                snapshots: vec![],
+                manifests: vec![],
+                registry: None,
+                app_state: None,
+            },
+        );
+        map.insert(
+            "fresh".to_string(),
+            Checkpoint {
+                id: "fresh".into(),
+                name: None,
+                at_ms: now - 1000,
+                tier: Tier::B,
+                actors: vec![],
+                marks: vec![],
+                snapshots: vec![],
+                manifests: vec![],
+                registry: None,
+                app_state: None,
+            },
+        );
+        prune_checkpoints_map(&mut map, now, 64);
+        assert!(!map.contains_key("old"));
+        assert!(map.contains_key("fresh"));
+    }
 }

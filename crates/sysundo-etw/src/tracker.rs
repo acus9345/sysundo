@@ -437,6 +437,10 @@ impl AttributionTracker {
                     _ => continue,
                 }
             }
+            let clean_key = collapse_reg_key(&rec.key);
+            if sysundo_core::denylist::reg_denied(rec.hive, &clean_key).is_some() {
+                continue;
+            }
             let target = match &rec.value_name {
                 Some(name) => {
                     Target::RegValue { hive: rec.hive, key: rec.key.clone(), name: name.clone() }
@@ -591,7 +595,13 @@ impl AttributionTracker {
 
             if let Some(existing) = cp.reg_touches.get_mut(&touch_key) {
                 existing.touch.record_touch(pid, actor_names, &image, timestamp_ms);
-                existing.kind = coalesce_reg_kind(&existing.kind, &kind);
+                match coalesce_reg_kind(&existing.kind, &kind) {
+                    Some(merged) => existing.kind = merged,
+                    None => {
+                        // Transient key/value created and later deleted within the same window.
+                        cp.reg_touches.remove(&touch_key);
+                    }
+                }
                 mutated = true;
                 continue;
             }
@@ -655,13 +665,23 @@ impl AttributionTracker {
     }
 }
 
-fn coalesce_reg_kind(prev: &ChangeKind, next: &ChangeKind) -> ChangeKind {
+fn coalesce_reg_kind(prev: &ChangeKind, next: &ChangeKind) -> Option<ChangeKind> {
     match (prev, next) {
+        // Created after the checkpoint and deleted before undo -> transient no-op.
+        (ChangeKind::Created, ChangeKind::Deleted) => None,
         // Created then modified is still a newly created target relative to the checkpoint.
-        (ChangeKind::Created, ChangeKind::Modified) => ChangeKind::Created,
+        (ChangeKind::Created, ChangeKind::Modified) => Some(ChangeKind::Created),
         // Otherwise the latest state transition wins.
-        _ => next.clone(),
+        _ => Some(next.clone()),
     }
+}
+
+fn collapse_reg_key(key: &str) -> String {
+    key.replace('/', "\\")
+        .split('\\')
+        .filter(|seg| !seg.is_empty())
+        .collect::<Vec<_>>()
+        .join("\\")
 }
 
 fn basename(image: &str) -> String {
@@ -939,6 +959,62 @@ mod tests {
         assert!(matches!(
             &unauth[0].target,
             Target::RegKey { hive: Hive::HklmSoftware, .. }
+        ));
+    }
+
+    #[test]
+    fn transient_reg_create_then_delete_is_dropped_and_denylist_is_filtered() {
+        let mut tracker = AttributionTracker::new(TrackerConfig::default());
+        tracker.on_event(EtwEvent::ProcessStart {
+            pid: 310,
+            parent_pid: 1,
+            image: "claude.exe".to_string(),
+            timestamp_ms: 1,
+        });
+        tracker.start_checkpoint("cp-1".to_string(), 10, vec![actor("claude", &[310])]);
+
+        // Transient key created then deleted within the same checkpoint window -> dropped.
+        tracker.on_event(EtwEvent::RegKeyCreate {
+            pid: 310,
+            hive: Hive::Hkcu,
+            key: r"Software\TransientKey".to_string(),
+            user_sid: Some("S-1-5-21-AAA".to_string()),
+            timestamp_ms: 20,
+        });
+        tracker.on_event(EtwEvent::RegKeyDelete {
+            pid: 310,
+            hive: Hive::Hkcu,
+            key: r"Software\TransientKey".to_string(),
+            user_sid: Some("S-1-5-21-AAA".to_string()),
+            timestamp_ms: 30,
+        });
+
+        // Denied ADR-006 key (even with leading/double backslash) -> filtered out.
+        tracker.on_event(EtwEvent::RegValueSet {
+            pid: 310,
+            hive: Hive::Hkcu,
+            key: r"\Software\Microsoft\\Windows\CurrentVersion\Internet Settings".to_string(),
+            value_name: "ProxyEnable".to_string(),
+            user_sid: Some("S-1-5-21-AAA".to_string()),
+            timestamp_ms: 40,
+        });
+
+        // Legitimate change -> retained.
+        tracker.on_event(EtwEvent::RegValueSet {
+            pid: 310,
+            hive: Hive::Hkcu,
+            key: r"Software\AllowedApp".to_string(),
+            value_name: "Setting".to_string(),
+            user_sid: Some("S-1-5-21-AAA".to_string()),
+            timestamp_ms: 50,
+        });
+
+        let changes = tracker.reg_changes("cp-1", Some("S-1-5-21-AAA")).unwrap();
+        assert_eq!(changes.len(), 1);
+        assert!(matches!(
+            &changes[0].target,
+            Target::RegValue { hive: Hive::Hkcu, key, name }
+                if key == r"Software\AllowedApp" && name == "Setting"
         ));
     }
 }
