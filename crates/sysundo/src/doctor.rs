@@ -315,8 +315,9 @@ fn probe_fixed_volumes() -> Vec<VolumeDiag> {
             "unsupported (not NTFS)".into()
         } else {
             let letter = root_str.trim_end_matches('\\');
-            let vol_path: Vec<u16> = format!(r"\\.\{letter}\0").encode_utf16().collect();
-            // SAFETY: opening volume handle read-only for `FSCTL_QUERY_USN_JOURNAL`, then closing.
+            let vol_path = volume_device_utf16(letter);
+            // SAFETY: `vol_path` is NUL-terminated UTF-16; opening volume handle read-only for
+            // `FSCTL_QUERY_USN_JOURNAL`, then closing immediately.
             unsafe {
                 let h = CreateFileW(
                     vol_path.as_ptr(),
@@ -359,4 +360,26 @@ fn probe_fixed_volumes() -> Vec<VolumeDiag> {
         });
     }
     out
+}
+
+/// Build a NUL-terminated UTF-16 Win32 volume device path like `\\.\C:`.
+fn volume_device_utf16(letter: &str) -> Vec<u16> {
+    format!(r"\\.\{letter}")
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn volume_device_utf16_is_nul_terminated_without_literal_backslash_zero() {
+        let wide = volume_device_utf16("C:");
+        assert_eq!(wide.last().copied(), Some(0));
+        let text = String::from_utf16(&wide[..wide.len() - 1]).unwrap();
+        assert_eq!(text, r"\\.\C:");
+        assert!(!text.contains(r"\0"));
+    }
 }

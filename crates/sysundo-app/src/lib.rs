@@ -24,7 +24,8 @@ pub use deskcrew::{
     read_deskcrew_sessions,
 };
 pub use processes::{
-    ProcessBackend, ProcessLayer, ProcessRecord, Win32ProcessBackend, current_parent_pid,
+    CloseError, ProcessBackend, ProcessLayer, ProcessRecord, Win32ProcessBackend,
+    current_parent_pid,
 };
 pub use windows::{
     ADR008_USER_ACTIVE_MS, WindowBackend, WindowLayer, WindowRecord, Win32WindowBackend,
@@ -170,9 +171,15 @@ mod tests {
                 pid: 42,
                 parent_pid: 1,
                 image: "notepad.exe".into(),
+                creation_time: Some(12345),
             }])
         }
-        fn post_wm_close(&self, _: u32) -> std::result::Result<usize, String> {
+        fn verify_and_post_wm_close(
+            &self,
+            _: u32,
+            _: &str,
+            _: Option<u64>,
+        ) -> std::result::Result<usize, CloseError> {
             Ok(1)
         }
     }

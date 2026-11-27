@@ -1,10 +1,10 @@
 //! Clipboard capture and restore (text, unicode, HTML, PNG, DIB formats ≤ 50 MB).
 //!
 //! Privacy & safety:
-//! - Clipboard contents are stored only in the content-addressed blob store and NEVER logged or
-//!   printed in plans.
-//! - Payloads exceeding `retention::MAX_PRE_IMAGE_BYTES` (50 MB) are not stored and are classed
-//!   as `Class::None("over 50 MB")`.
+//! - Clipboard contents are stored in a compact binary framing (`SYSCB1\0\0`) inside the
+//!   content-addressed blob store and NEVER logged or printed in plans.
+//! - Payloads whose raw or encoded size exceeds `retention::MAX_PRE_IMAGE_BYTES` (50 MB) are not
+//!   stored and degrade cleanly to `oversized: true` (`Class::None("over 50 MB")`).
 //! - Opening the clipboard retries briefly when another app holds it open.
 
 use crate::{load_app_state, now_ms, save_app_state};
@@ -23,8 +23,11 @@ use sysundo_core::traits::{ChangeSource, Restorer, Result, Store};
 const CLIPBOARD_OPEN_RETRIES: usize = 5;
 const CLIPBOARD_RETRY_MS: u64 = 25;
 
+/// Binary blob header magic (`SYSCB1\0\0`).
+const BINARY_MAGIC: &[u8; 8] = b"SYSCB1\0\0";
+
 /// Logical clipboard format supported by sysundo v0.1.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum ClipboardFormat {
     Text,
     UnicodeText,
@@ -45,6 +48,29 @@ impl ClipboardFormat {
             Self::DibV5 => "CF_DIBV5",
         }
     }
+
+    fn tag(self) -> u8 {
+        match self {
+            Self::Text => 1,
+            Self::UnicodeText => 2,
+            Self::Html => 3,
+            Self::Png => 4,
+            Self::Dib => 5,
+            Self::DibV5 => 6,
+        }
+    }
+
+    fn from_tag(tag: u8) -> Option<Self> {
+        match tag {
+            1 => Some(Self::Text),
+            2 => Some(Self::UnicodeText),
+            3 => Some(Self::Html),
+            4 => Some(Self::Png),
+            5 => Some(Self::Dib),
+            6 => Some(Self::DibV5),
+            _ => None,
+        }
+    }
 }
 
 /// Raw bytes for one clipboard format.
@@ -54,7 +80,7 @@ pub struct ClipboardEntry {
     pub bytes: Vec<u8>,
 }
 
-/// Complete captured clipboard payload (stored in `Store` as a blob).
+/// Complete captured clipboard payload (stored in `Store` as a compact binary blob).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClipboardPayload {
     pub entries: Vec<ClipboardEntry>,
@@ -63,6 +89,83 @@ pub struct ClipboardPayload {
 impl ClipboardPayload {
     pub fn total_bytes(&self) -> u64 {
         self.entries.iter().map(|e| e.bytes.len() as u64).sum()
+    }
+
+    /// Exact encoded size in bytes for `encode_binary`.
+    pub fn encoded_len(&self) -> u64 {
+        // 8-byte magic + 4-byte entry count + 5 bytes (1-byte tag + 4-byte len) per entry.
+        let mut total: u64 = 12;
+        for entry in &self.entries {
+            total = total
+                .saturating_add(5)
+                .saturating_add(entry.bytes.len() as u64);
+        }
+        total
+    }
+
+    /// Encode into compact binary framing:
+    /// `[magic: 8B][count: u32 LE]([tag: u8][len: u32 LE][bytes: len])*`.
+    /// Returns `Err` if the encoded size exceeds `max_bytes` or any count/length overflows `u32`.
+    pub fn encode_binary(&self, max_bytes: u64) -> Result<Vec<u8>> {
+        let needed = self.encoded_len();
+        if needed > max_bytes {
+            return Err(format!(
+                "encoded clipboard payload ({needed} bytes) exceeds limit ({max_bytes} bytes)"
+            ));
+        }
+        let count = u32::try_from(self.entries.len())
+            .map_err(|_| "clipboard entry count overflows u32".to_string())?;
+        let mut buf = Vec::with_capacity(needed as usize);
+        buf.extend_from_slice(BINARY_MAGIC);
+        buf.extend_from_slice(&count.to_le_bytes());
+        for entry in &self.entries {
+            let len = u32::try_from(entry.bytes.len())
+                .map_err(|_| "clipboard entry length overflows u32".to_string())?;
+            buf.push(entry.format.tag());
+            buf.extend_from_slice(&len.to_le_bytes());
+            buf.extend_from_slice(&entry.bytes);
+        }
+        Ok(buf)
+    }
+
+    /// Decode compact binary framing written by `encode_binary`.
+    pub fn decode_binary(raw: &[u8]) -> Result<Self> {
+        if (raw.len() as u64) > MAX_PRE_IMAGE_BYTES {
+            return Err("clipboard blob exceeds MAX_PRE_IMAGE_BYTES".into());
+        }
+        if raw.len() < 12 || &raw[..8] != BINARY_MAGIC {
+            return Err("invalid clipboard blob magic".into());
+        }
+        let count = u32::from_le_bytes(raw[8..12].try_into().expect("4 bytes")) as usize;
+        // Sanity check: each entry takes at least 5 bytes.
+        if count > (raw.len() - 12) / 5 {
+            return Err("corrupt clipboard blob entry count".into());
+        }
+        let mut offset = 12usize;
+        let mut entries = Vec::with_capacity(count);
+        for _ in 0..count {
+            if offset + 5 > raw.len() {
+                return Err("truncated clipboard blob entry header".into());
+            }
+            let format = ClipboardFormat::from_tag(raw[offset])
+                .ok_or_else(|| format!("unknown clipboard format tag {}", raw[offset]))?;
+            let len =
+                u32::from_le_bytes(raw[offset + 1..offset + 5].try_into().expect("4 bytes"))
+                    as usize;
+            offset += 5;
+            if len > raw.len().saturating_sub(offset) {
+                return Err("truncated clipboard blob entry payload".into());
+            }
+            entries.push(ClipboardEntry {
+                format,
+                bytes: raw[offset..offset + len].to_vec(),
+            });
+            offset += len;
+        }
+        if offset != raw.len() {
+            return Err("trailing bytes in clipboard blob".into());
+        }
+        Ok(Self { entries })
     }
 
     pub fn fingerprint(&self) -> Fingerprint {
@@ -293,6 +396,7 @@ impl ClipboardBackend for Win32ClipboardBackend {
 pub struct ClipboardLayer {
     store: Arc<dyn Store>,
     backend: Box<dyn ClipboardBackend>,
+    max_blob_bytes: u64,
 }
 
 impl ClipboardLayer {
@@ -301,7 +405,17 @@ impl ClipboardLayer {
     }
 
     pub fn with_backend(store: Arc<dyn Store>, backend: Box<dyn ClipboardBackend>) -> Self {
-        Self { store, backend }
+        Self {
+            store,
+            backend,
+            max_blob_bytes: MAX_PRE_IMAGE_BYTES,
+        }
+    }
+
+    /// Lower the per-blob byte limit (clamped to `MAX_PRE_IMAGE_BYTES`).
+    pub fn with_max_blob_bytes(mut self, limit: u64) -> Self {
+        self.max_blob_bytes = limit.min(MAX_PRE_IMAGE_BYTES);
+        self
     }
 
     fn current_fingerprint(&self) -> Result<Fingerprint> {
@@ -335,20 +449,32 @@ impl ChangeSource for ClipboardLayer {
             ClipboardRead::Ok(payload) => {
                 let total_bytes = payload.total_bytes();
                 let fingerprint = payload.fingerprint();
-                let formats = payload
+                let formats: Vec<String> = payload
                     .entries
                     .iter()
                     .map(|e| e.format.label().to_string())
                     .collect();
-                let bytes = serde_json::to_vec(&payload)
-                    .map_err(|e| format!("failed to serialize clipboard payload: {e}"))?;
-                let blob = self.store.put(&bytes)?;
-                ClipboardMeta {
-                    blob: Some(blob),
-                    fingerprint,
-                    total_bytes,
-                    oversized: false,
-                    formats,
+
+                // Check encoded binary blob size against limit BEFORE writing to store; degrade
+                // cleanly to `oversized: true` if framing pushes a boundary payload over the cap.
+                if payload.encoded_len() > self.max_blob_bytes {
+                    ClipboardMeta {
+                        blob: None,
+                        fingerprint,
+                        total_bytes,
+                        oversized: true,
+                        formats,
+                    }
+                } else {
+                    let bytes = payload.encode_binary(self.max_blob_bytes)?;
+                    let blob = self.store.put(&bytes)?;
+                    ClipboardMeta {
+                        blob: Some(blob),
+                        fingerprint,
+                        total_bytes,
+                        oversized: false,
+                        formats,
+                    }
                 }
             }
         };
@@ -452,7 +578,7 @@ impl Restorer for ClipboardLayer {
                 };
             }
         };
-        let payload: ClipboardPayload = match serde_json::from_slice(&raw) {
+        let payload = match ClipboardPayload::decode_binary(&raw) {
             Ok(p) => p,
             Err(e) => {
                 return StepReport {
@@ -463,9 +589,10 @@ impl Restorer for ClipboardLayer {
             }
         };
 
-        // Save current clipboard for redo before replacing.
+        // Save current clipboard for redo before replacing (compact binary, within cap).
         let redo = match self.backend.read() {
-            Ok(ClipboardRead::Ok(current)) => serde_json::to_vec(&current)
+            Ok(ClipboardRead::Ok(current)) => current
+                .encode_binary(self.max_blob_bytes)
                 .ok()
                 .and_then(|b| self.store.put(&b).ok())
                 .map(PreImage::Blob),
@@ -497,16 +624,27 @@ mod tests {
 
     struct MemStore {
         blobs: Mutex<HashMap<String, Vec<u8>>>,
+        max_bytes: u64,
     }
     impl MemStore {
         fn new() -> Arc<Self> {
             Arc::new(Self {
                 blobs: Mutex::new(HashMap::new()),
+                max_bytes: MAX_PRE_IMAGE_BYTES,
+            })
+        }
+        fn with_limit(max_bytes: u64) -> Arc<Self> {
+            Arc::new(Self {
+                blobs: Mutex::new(HashMap::new()),
+                max_bytes,
             })
         }
     }
     impl Store for MemStore {
         fn put(&self, bytes: &[u8]) -> Result<String> {
+            if (bytes.len() as u64) > self.max_bytes {
+                return Err("blob exceeds store limit".into());
+            }
             let mut blobs = self.blobs.lock().unwrap();
             let id = format!("cb-{}", blobs.len());
             blobs.insert(id.clone(), bytes.to_vec());
@@ -582,6 +720,52 @@ mod tests {
     }
 
     #[test]
+    fn binary_framing_round_trip_and_compactness() {
+        let png_bytes: Vec<u8> = (0u8..=255).cycle().take(4096).collect();
+        let payload = ClipboardPayload {
+            entries: vec![
+                ClipboardEntry {
+                    format: ClipboardFormat::Text,
+                    bytes: b"hello\0".to_vec(),
+                },
+                ClipboardEntry {
+                    format: ClipboardFormat::UnicodeText,
+                    bytes: vec![0x41, 0x00, 0x00, 0x00],
+                },
+                ClipboardEntry {
+                    format: ClipboardFormat::Html,
+                    bytes: b"<b>hi</b>".to_vec(),
+                },
+                ClipboardEntry {
+                    format: ClipboardFormat::Png,
+                    bytes: png_bytes,
+                },
+                ClipboardEntry {
+                    format: ClipboardFormat::Dib,
+                    bytes: vec![1, 2, 3, 4],
+                },
+                ClipboardEntry {
+                    format: ClipboardFormat::DibV5,
+                    bytes: vec![5, 6, 7, 8],
+                },
+            ],
+        };
+
+        let encoded = payload.encode_binary(MAX_PRE_IMAGE_BYTES).unwrap();
+        // Framing overhead is strictly 12 + 5 * 6 = 42 bytes (no 3-4x JSON Vec<u8> bloat!).
+        assert_eq!(encoded.len() as u64, payload.total_bytes() + 42);
+        let decoded = ClipboardPayload::decode_binary(&encoded).unwrap();
+        assert_eq!(decoded, payload);
+
+        // Corrupt / truncated / trailing data rejected.
+        assert!(ClipboardPayload::decode_binary(b"badmagic0000").is_err());
+        assert!(ClipboardPayload::decode_binary(&encoded[..encoded.len() - 1]).is_err());
+        let mut with_trailing = encoded.clone();
+        with_trailing.push(0);
+        assert!(ClipboardPayload::decode_binary(&with_trailing).is_err());
+    }
+
+    #[test]
     fn clipboard_round_trip_and_redo() {
         let store = MemStore::new();
         let state = Arc::new(Mutex::new(ClipboardRead::Ok(text_payload("original"))));
@@ -630,6 +814,40 @@ mod tests {
         layer.capture(&mut cp).unwrap();
         *state.lock().unwrap() = ClipboardRead::Ok(text_payload("small now"));
 
+        let changes = layer.changes(&cp).unwrap();
+        assert_eq!(changes.len(), 1);
+        let step = layer.plan_step(&cp, &changes[0]).unwrap();
+        assert_eq!(step.class, Class::None("over 50 MB".into()));
+        assert_eq!(step.action, RestoreAction::Skip);
+    }
+
+    #[test]
+    fn encoded_size_over_limit_degrades_cleanly_to_oversized() {
+        // Raw payload is 100 bytes, limit is 108 bytes -> encoded length is 117 bytes > 108.
+        let store = MemStore::with_limit(512);
+        let state = Arc::new(Mutex::new(ClipboardRead::Ok(ClipboardPayload {
+            entries: vec![ClipboardEntry {
+                format: ClipboardFormat::Png,
+                bytes: vec![0xAB; 100],
+            }],
+        })));
+        let layer = ClipboardLayer::with_backend(
+            store.clone(),
+            Box::new(MockClipboard {
+                state: state.clone(),
+            }),
+        )
+        .with_max_blob_bytes(108);
+
+        let mut cp = blank_cp();
+        // Capture succeeds (does NOT error) and records `oversized: true` with `blob: None`.
+        layer.capture(&mut cp).unwrap();
+        let app_state = load_app_state(store.as_ref(), &cp).unwrap();
+        let meta = app_state.clipboard.unwrap();
+        assert!(meta.oversized);
+        assert!(meta.blob.is_none());
+
+        *state.lock().unwrap() = ClipboardRead::Ok(text_payload("small"));
         let changes = layer.changes(&cp).unwrap();
         assert_eq!(changes.len(), 1);
         let step = layer.plan_step(&cp, &changes[0]).unwrap();

@@ -165,7 +165,10 @@ impl Planner for CorePlanner {
         let original = store.load_plan(&record.plan_id)?;
         let mut redo = plan::build_redo_plan(&original, &record.reports, restorers, &SystemClock)?;
         // Core can't decode window redo blobs (their format belongs to sysundo-app), so it
-        // marks them unsupported; turn them back into a background-only `PlaceWindow`.
+        // marks them unsupported (`RestoreAction::Skip`, phase 8); turn them back into a
+        // background-only `PlaceWindow` and re-sort them into phase 5 (after registry, before
+        // clipboard/close-new/skip).
+        let mut patched_window = false;
         for step in &mut redo.steps {
             if !matches!(step.change.target, Target::Window { .. }) || !matches!(step.action, RestoreAction::Skip) {
                 continue;
@@ -186,8 +189,36 @@ impl Planner for CorePlanner {
             if let Some(restorer) = restorers.iter().find(|r| r.kind() == Kind::Windows) {
                 step.now = restorer.fingerprint(&step.change.target)?;
             }
+            patched_window = true;
+        }
+        if patched_window {
+            redo.steps.sort_by_key(redo_step_phase);
         }
         Ok(redo)
+    }
+}
+
+/// Phase ordering matching `sysundo_core::plan::step_sort_key` so patched `PlaceWindow` steps
+/// move from phase 8 (`Skip`) into phase 5 while preserving core's relative order in all phases.
+fn redo_step_phase(step: &sysundo_core::model::PlanStep) -> u8 {
+    match &step.action {
+        RestoreAction::MakeDir => 0,
+        RestoreAction::WriteFile { .. } => {
+            if matches!(step.change.kind, sysundo_core::model::ChangeKind::Renamed { .. }) {
+                2
+            } else {
+                1
+            }
+        }
+        RestoreAction::Recycle => 3,
+        RestoreAction::RestoreRegKey { .. }
+        | RestoreAction::SetRegValue { .. }
+        | RestoreAction::DeleteRegValue
+        | RestoreAction::DeleteRegKey => 4,
+        RestoreAction::PlaceWindow { .. } => 5,
+        RestoreAction::SetClipboard { .. } => 6,
+        RestoreAction::CloseWindows => 7,
+        RestoreAction::Skip => 8,
     }
 }
 
@@ -206,5 +237,127 @@ mod tests {
         ];
         let records = JournalRecord::from_entries(entries);
         assert_eq!(records.iter().map(|r| r.plan_id.as_str()).collect::<Vec<_>>(), ["p1", "p2"]);
+    }
+
+    #[test]
+    fn redo_plan_resorts_patched_window_step_to_phase_five() {
+        use std::path::PathBuf;
+        use sysundo_core::model::{ChangeKind, Fingerprint, PlanStep};
+        use sysundo_core::store::FsStore;
+        use tempfile::tempdir;
+
+        let dir = tempdir().unwrap();
+        let store = FsStore::open(dir.path().to_path_buf()).unwrap();
+
+        let file_blob = store.put(b"after-file").unwrap();
+        let clip_blob = store.put(b"after-clip").unwrap();
+        let win_rec = WindowRecord {
+            image: "notepad.exe".into(),
+            class: "Notepad".into(),
+            title: "Notes".into(),
+            rect: (50, 60, 700, 500),
+            show_cmd: 1,
+        };
+        let win_blob = store.put(&serde_json::to_vec(&win_rec).unwrap()).unwrap();
+
+        let file_target = Target::File {
+            path: PathBuf::from(r"C:\work\a.txt"),
+        };
+        let win_target = win_rec.target();
+        let clip_target = Target::Clipboard;
+
+        let original_plan = Plan {
+            id: "plan-orig".into(),
+            checkpoint: "cp-1".into(),
+            created_ms: 100,
+            steps: vec![
+                PlanStep {
+                    change: Change {
+                        target: file_target.clone(),
+                        kind: ChangeKind::Modified,
+                        attribution: Attribution::Unattributed,
+                        first_ms: 1,
+                        last_ms: 1,
+                        drift_before_checkpoint: false,
+                    },
+                    action: RestoreAction::WriteFile {
+                        from: PreImage::Blob(file_blob.clone()),
+                    },
+                    class: Class::Exact,
+                    now: Fingerprint::Unknown,
+                    blocked: None,
+                },
+                PlanStep {
+                    change: Change {
+                        target: win_target.clone(),
+                        kind: ChangeKind::StateChanged,
+                        attribution: Attribution::Unattributed,
+                        first_ms: 1,
+                        last_ms: 1,
+                        drift_before_checkpoint: false,
+                    },
+                    action: RestoreAction::PlaceWindow {
+                        rect: (0, 0, 500, 400),
+                        show_cmd: 1,
+                    },
+                    class: Class::BestEffort,
+                    now: Fingerprint::Unknown,
+                    blocked: None,
+                },
+                PlanStep {
+                    change: Change {
+                        target: clip_target.clone(),
+                        kind: ChangeKind::StateChanged,
+                        attribution: Attribution::Unattributed,
+                        first_ms: 1,
+                        last_ms: 1,
+                        drift_before_checkpoint: false,
+                    },
+                    action: RestoreAction::SetClipboard {
+                        from: clip_blob.clone(),
+                    },
+                    class: Class::BestEffort,
+                    now: Fingerprint::Unknown,
+                    blocked: None,
+                },
+            ],
+        };
+        store.save_plan(&original_plan).unwrap();
+
+        let rec = JournalRecord {
+            at_ms: 200,
+            plan_id: original_plan.id.clone(),
+            checkpoint_id: "cp-1".into(),
+            reports: vec![
+                StepReport {
+                    target: file_target.clone(),
+                    outcome: StepOutcome::Done,
+                    redo: Some(PreImage::Blob(file_blob)),
+                },
+                StepReport {
+                    target: win_target.clone(),
+                    outcome: StepOutcome::Done,
+                    redo: Some(PreImage::Blob(win_blob)),
+                },
+                StepReport {
+                    target: clip_target.clone(),
+                    outcome: StepOutcome::Done,
+                    redo: Some(PreImage::Blob(clip_blob)),
+                },
+            ],
+        };
+
+        let redo = CorePlanner.build_redo_plan(&rec, &[], &store).unwrap();
+        assert_eq!(redo.steps.len(), 3);
+        // Phase 1: WriteFile, Phase 5: PlaceWindow (patched from Skip phase 8), Phase 6: SetClipboard.
+        assert!(matches!(redo.steps[0].action, RestoreAction::WriteFile { .. }));
+        assert_eq!(
+            redo.steps[1].action,
+            RestoreAction::PlaceWindow {
+                rect: (50, 60, 700, 500),
+                show_cmd: 1
+            }
+        );
+        assert!(matches!(redo.steps[2].action, RestoreAction::SetClipboard { .. }));
     }
 }

@@ -45,6 +45,96 @@ pub struct SafeStepReportView {
     pub has_redo: bool,
 }
 
+/// Privacy-safe summary of a checkpoint for `--json` and MCP `history`.
+#[derive(Clone, Debug, Serialize)]
+pub struct SafeCheckpointView {
+    pub id: String,
+    pub name: Option<String>,
+    pub tier: Tier,
+    pub at_ms: u128,
+    pub actors: Vec<String>,
+}
+
+/// Privacy-safe summary of one applied undo/redo journal record (no raw `PreImage` / `RegData`).
+#[derive(Clone, Debug, Serialize)]
+pub struct SafeAppliedView {
+    pub plan_id: String,
+    pub checkpoint_id: String,
+    pub at_ms: u128,
+    pub done: usize,
+    pub refused: usize,
+    pub failed: usize,
+    pub total: usize,
+    pub reports: Vec<SafeStepReportView>,
+}
+
+/// Privacy-safe history response shared by `sysundo history --json` and MCP `history`.
+#[derive(Clone, Debug, Serialize)]
+pub struct SafeHistoryView {
+    pub checkpoints: Vec<SafeCheckpointView>,
+    pub applied: Vec<SafeAppliedView>,
+}
+
+impl SafeHistoryView {
+    pub fn from_history(checkpoints: &[Checkpoint], records: &[JournalRecord], limit: usize) -> Self {
+        let checkpoints = checkpoints
+            .iter()
+            .rev()
+            .take(limit)
+            .map(|cp| SafeCheckpointView {
+                id: cp.id.clone(),
+                name: cp.name.clone(),
+                tier: cp.tier,
+                at_ms: cp.at_ms,
+                actors: cp.actors.iter().map(|a| a.name.clone()).collect(),
+            })
+            .collect();
+
+        let applied = records
+            .iter()
+            .rev()
+            .take(limit)
+            .map(|rec| {
+                let done = rec
+                    .reports
+                    .iter()
+                    .filter(|r| r.outcome == StepOutcome::Done)
+                    .count();
+                let refused = rec
+                    .reports
+                    .iter()
+                    .filter(|r| matches!(r.outcome, StepOutcome::Refused(_)))
+                    .count();
+                let failed = rec
+                    .reports
+                    .iter()
+                    .filter(|r| matches!(r.outcome, StepOutcome::Failed(_)))
+                    .count();
+                let reports = rec
+                    .reports
+                    .iter()
+                    .map(SafeStepReportView::from_report)
+                    .collect();
+                SafeAppliedView {
+                    plan_id: rec.plan_id.clone(),
+                    checkpoint_id: rec.checkpoint_id.clone(),
+                    at_ms: rec.at_ms,
+                    done,
+                    refused,
+                    failed,
+                    total: rec.reports.len(),
+                    reports,
+                }
+            })
+            .collect();
+
+        Self {
+            checkpoints,
+            applied,
+        }
+    }
+}
+
 impl SafePlanView {
     pub fn from_output(out: &PlanBuildOutput) -> Self {
         let mut runnable = 0usize;
@@ -491,5 +581,44 @@ mod tests {
 
         let safe_json = serde_json::to_string(&SafePlanView::from_output(&out)).unwrap();
         assert!(!safe_json.contains(secret));
+    }
+
+    #[test]
+    fn safe_history_view_never_leaks_raw_preimage_or_internal_details() {
+        let secret_blob = "deadbeef".repeat(8);
+        let cp = Checkpoint {
+            id: "cp-1".into(),
+            name: Some("before".into()),
+            at_ms: 100,
+            tier: Tier::A,
+            actors: vec![],
+            marks: vec![],
+            snapshots: vec![],
+            manifests: vec![],
+            registry: None,
+            app_state: None,
+        };
+        let rec = JournalRecord {
+            at_ms: 200,
+            plan_id: "plan-1".into(),
+            checkpoint_id: "cp-1".into(),
+            reports: vec![StepReport {
+                target: Target::RegValue {
+                    hive: Hive::Hkcu,
+                    key: r"Software\App".into(),
+                    name: "ApiKey".into(),
+                },
+                outcome: StepOutcome::Done,
+                redo: Some(PreImage::RegBlob(secret_blob.clone())),
+            }],
+        };
+
+        let view = SafeHistoryView::from_history(&[cp], &[rec], 10);
+        let json = serde_json::to_string(&view).unwrap();
+        assert!(!json.contains(&secret_blob));
+        assert_eq!(view.checkpoints.len(), 1);
+        assert_eq!(view.applied.len(), 1);
+        assert_eq!(view.applied[0].done, 1);
+        assert!(view.applied[0].reports[0].has_redo);
     }
 }
