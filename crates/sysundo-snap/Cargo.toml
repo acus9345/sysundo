@@ -11,6 +11,17 @@ rust-version.workspace = true
 sysundo-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_Storage_Vss",
+    "Win32_System_Com",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_LibraryLoader",
+] }
 
 [lints]
 workspace = true
