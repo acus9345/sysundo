@@ -13,6 +13,9 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
+use std::fs::File;
+use std::io::{Read, Write};
+use std::os::windows::io::FromRawHandle;
 use std::path::{Path, PathBuf};
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,15 +23,25 @@ use std::sync::OnceLock;
 use sysundo_core::retention::{MAX_OWN_SNAPSHOTS, MIN_SNAPSHOT_INTERVAL_SECS};
 use sysundo_core::{SnapshotRef, VolumeMark};
 use windows::Win32::Foundation::{
-    ERROR_SUCCESS, HLOCAL, LocalFree, RPC_E_CHANGED_MODE, S_FALSE, S_OK,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS,
+    HANDLE, HLOCAL, LocalFree, RPC_E_CHANGED_MODE, S_FALSE, S_OK,
 };
 use windows::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1, SE_FILE_OBJECT,
-    SetNamedSecurityInfoW,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
+    SE_FILE_OBJECT, SetSecurityInfo,
 };
 use windows::Win32::Security::{
-    ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, PROTECTED_DACL_SECURITY_INFORMATION,
-    PSECURITY_DESCRIPTOR,
+    ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, IsWellKnownSid,
+    OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    SECURITY_ATTRIBUTES, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+};
+use windows::Win32::Storage::FileSystem::{
+    BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
+    FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    GetFileInformationByHandle, MOVEFILE_REPLACE_EXISTING, MoveFileExW, OPEN_EXISTING,
+    READ_CONTROL, WRITE_DAC,
 };
 use windows::Win32::Storage::Vss::{
     IVssAsync, IVssDifferentialSoftwareSnapshotMgmt, IVssEnumObject, IVssSnapshotMgmt,
@@ -46,8 +59,13 @@ use windows::core::{BOOL, GUID, HRESULT, IUnknown_Vtbl, Interface, PCSTR, PCWSTR
 /// Default broker state file recording sysundo-owned VSS snapshot IDs.
 pub const DEFAULT_REGISTRY_PATH: &str = r"C:\ProgramData\sysundo\snapshots.json";
 
-/// SDDL granting Full Access exclusively to LocalSystem (`SY`) and Builtin Administrators (`BA`).
-pub const ADMIN_ONLY_SDDL: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)";
+/// Protected SDDL granting Full Access exclusively to LocalSystem (`SY`) and Builtin
+/// Administrators (`BA`) with `OICI` inheritance for admin-only directories.
+pub const ADMIN_ONLY_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+
+/// Protected SDDL granting Full Access exclusively to LocalSystem (`SY`) and Builtin
+/// Administrators (`BA`) for admin-only files.
+pub const ADMIN_ONLY_FILE_SDDL: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)";
 
 /// Microsoft Software Shadow Copy Provider 1.0 GUID (`{b5946137-7b9f-4925-af80-51abd60b20d5}`).
 const MSFT_VSS_PROVIDER_ID: GUID = GUID::from_u128(0xb5946137_7b9f_4925_af80_51abd60b20d5);
@@ -119,21 +137,27 @@ pub struct SnapshotRegistry {
 
 impl SnapshotRegistry {
     /// Load (or initialize empty) a snapshot registry at `path`.
-    /// When `apply_admin_acl` is `true`, the parent directory and file receive a protected
-    /// `SYSTEM + Administrators` DACL on save.
+    /// When `apply_admin_acl` is `true`, verifies any existing parent directory and registry file
+    /// are non-reparse and owned by LocalSystem or Builtin Administrators, and enforces the
+    /// protected `OICI` SYSTEM+Admins DACL before reading or writing.
     pub fn load(path: impl Into<PathBuf>, apply_admin_acl: bool) -> Result<Self, SnapError> {
         let path = path.into();
-        let entries = if path.exists() {
-            let bytes = std::fs::read(&path)?;
-            if bytes.is_empty() {
-                Vec::new()
-            } else {
+        if apply_admin_acl
+            && let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+            && std::fs::symlink_metadata(parent).is_ok()
+        {
+            ensure_secure_admin_dir(parent)?;
+        }
+
+        let entries = match read_registry_file_no_reparse(&path, apply_admin_acl)? {
+            None => Vec::new(),
+            Some(bytes) if bytes.is_empty() => Vec::new(),
+            Some(bytes) => {
                 let parsed: RegistryFile = serde_json::from_slice(&bytes)
                     .map_err(|e| SnapError::Other(format!("invalid snapshot registry JSON: {e}")))?;
                 parsed.snapshots
             }
-        } else {
-            Vec::new()
         };
         Ok(Self {
             path,
@@ -185,14 +209,16 @@ impl SnapshotRegistry {
         self.entries.len() != before
     }
 
-    /// Atomically persist the snapshot registry to disk (temp file in same directory + rename).
+    /// Atomically persist the snapshot registry to disk (non-reparse `CREATE_NEW` temp file in
+    /// the verified parent directory + `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`).
     pub fn save(&self) -> Result<(), SnapError> {
         if let Some(parent) = self.path.parent()
             && !parent.as_os_str().is_empty()
         {
-            std::fs::create_dir_all(parent)?;
             if self.apply_admin_acl {
-                apply_admin_only_dacl(parent)?;
+                ensure_secure_admin_dir(parent)?;
+            } else {
+                std::fs::create_dir_all(parent)?;
             }
         }
 
@@ -209,85 +235,423 @@ impl SnapshotRegistry {
             "json.tmp.{}.{seq}",
             std::process::id()
         ));
-        std::fs::write(&tmp, &json)?;
-        if self.apply_admin_acl
-            && let Err(e) = apply_admin_only_dacl(&tmp)
-        {
+
+        write_temp_file_secure(&tmp, &json, self.apply_admin_acl)?;
+
+        let tmp_wide = to_wide_null(&tmp.to_string_lossy());
+        let dst_wide = to_wide_null(&self.path.to_string_lossy());
+        // SAFETY: both paths are null-terminated UTF-16 strings in the same directory.
+        let moved = unsafe {
+            MoveFileExW(
+                PCWSTR(tmp_wide.as_ptr()),
+                PCWSTR(dst_wide.as_ptr()),
+                MOVEFILE_REPLACE_EXISTING,
+            )
+        };
+        if let Err(e) = moved {
             let _ = std::fs::remove_file(&tmp);
-            return Err(e);
-        }
-        if let Err(e) = std::fs::rename(&tmp, &self.path) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(SnapError::Io(e));
+            return Err(SnapError::Win32 {
+                op: "MoveFileExW",
+                code: e.code().0 as u32,
+                message: format!("{}: {}", self.path.display(), e.message()),
+            });
         }
         Ok(())
     }
 }
 
-/// Apply the protected `SYSTEM + Administrators` DACL (`ADMIN_ONLY_SDDL`) to a file or directory.
-pub fn apply_admin_only_dacl(path: &Path) -> Result<(), SnapError> {
-    let sddl_wide = to_wide_null(ADMIN_ONLY_SDDL);
-    let mut sd = PSECURITY_DESCRIPTOR::default();
-    // SAFETY: `sddl_wide` is null-terminated; `sd` receives an allocated security descriptor.
-    unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            PCWSTR(sddl_wide.as_ptr()),
-            SDDL_REVISION_1,
-            &mut sd,
-            None,
-        )
-    }
-    .map_err(|e| SnapError::Win32 {
-        op: "ConvertStringSecurityDescriptorToSecurityDescriptorW",
-        code: e.code().0 as u32,
-        message: e.message(),
-    })?;
+struct OwnedSd(PSECURITY_DESCRIPTOR);
 
-    struct SdGuard(PSECURITY_DESCRIPTOR);
-    impl Drop for SdGuard {
-        fn drop(&mut self) {
-            if !self.0.0.is_null() {
-                // SAFETY: allocated by ConvertStringSecurityDescriptorToSecurityDescriptorW.
-                let _ = unsafe { LocalFree(Some(HLOCAL(self.0.0))) };
-            }
+impl OwnedSd {
+    fn from_sddl(sddl: &str) -> Result<Self, SnapError> {
+        let sddl_wide = to_wide_null(sddl);
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: `sddl_wide` is null-terminated; `sd` receives a LocalAlloc security descriptor.
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(sddl_wide.as_ptr()),
+                SDDL_REVISION_1,
+                &mut sd,
+                None,
+            )
+        }
+        .map_err(|e| SnapError::Win32 {
+            op: "ConvertStringSecurityDescriptorToSecurityDescriptorW",
+            code: e.code().0 as u32,
+            message: e.message(),
+        })?;
+        Ok(Self(sd))
+    }
+
+    fn dacl(&self) -> Result<*const ACL, SnapError> {
+        let mut dacl_present = BOOL(0);
+        let mut dacl_defaulted = BOOL(0);
+        let mut dacl: *mut ACL = ptr::null_mut();
+        // SAFETY: `self.0` is a valid security descriptor owned by `self`.
+        unsafe {
+            GetSecurityDescriptorDacl(self.0, &mut dacl_present, &mut dacl, &mut dacl_defaulted)
+        }
+        .map_err(|e| SnapError::Win32 {
+            op: "GetSecurityDescriptorDacl",
+            code: e.code().0 as u32,
+            message: e.message(),
+        })?;
+        if !dacl_present.as_bool() || dacl.is_null() {
+            return Err(SnapError::Other("SDDL produced no DACL".into()));
+        }
+        Ok(dacl as *const ACL)
+    }
+}
+
+impl Drop for OwnedSd {
+    fn drop(&mut self) {
+        if !self.0.0.is_null() {
+            // SAFETY: allocated by ConvertStringSecurityDescriptorToSecurityDescriptorW or GetSecurityInfo.
+            let _ = unsafe { LocalFree(Some(HLOCAL(self.0.0))) };
         }
     }
-    let _sd_guard = SdGuard(sd);
+}
 
-    let mut dacl_present = BOOL(0);
-    let mut dacl_defaulted = BOOL(0);
-    let mut dacl: *mut ACL = ptr::null_mut();
-    // SAFETY: `sd` is a valid security descriptor owned by `_sd_guard`.
-    unsafe {
-        GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted)
+struct HandleGuard(HANDLE);
+
+impl Drop for HandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: handle is owned exclusively by this guard.
+            let _ = unsafe { CloseHandle(self.0) };
+        }
     }
-    .map_err(|e| SnapError::Win32 {
-        op: "GetSecurityDescriptorDacl",
-        code: e.code().0 as u32,
-        message: e.message(),
-    })?;
+}
 
-    let path_wide = to_wide_null(&path.to_string_lossy());
-    // SAFETY: `path_wide` is null-terminated; `dacl` points inside `_sd_guard`.
+/// Check whether `sid` is `NT AUTHORITY\SYSTEM` or `BUILTIN\Administrators`.
+pub(crate) fn is_admin_or_system_sid(sid: PSID) -> bool {
+    if sid.0.is_null() {
+        return false;
+    }
+    // SAFETY: `sid` is a valid non-null Win32 SID pointer.
+    unsafe {
+        IsWellKnownSid(sid, WinLocalSystemSid).as_bool()
+            || IsWellKnownSid(sid, WinBuiltinAdministratorsSid).as_bool()
+    }
+}
+
+/// Verify via `GetSecurityInfo` on an open handle that the object's owner is either LocalSystem
+/// or Builtin Administrators.
+fn verify_handle_owner_admin_or_system(handle: HANDLE, path: &Path) -> Result<(), SnapError> {
+    let mut owner_sid = PSID::default();
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: `handle` is an open file/dir handle with `READ_CONTROL`.
     let status = unsafe {
-        SetNamedSecurityInfoW(
-            PCWSTR(path_wide.as_ptr()),
+        GetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            Some(&mut owner_sid),
+            None,
+            None,
+            None,
+            Some(&mut sd),
+        )
+    };
+    let _sd_guard = OwnedSd(sd);
+    if status != ERROR_SUCCESS {
+        return Err(SnapError::Win32 {
+            op: "GetSecurityInfo(OWNER)",
+            code: status.0,
+            message: format!("failed to query owner of {}", path.display()),
+        });
+    }
+    if !is_admin_or_system_sid(owner_sid) {
+        return Err(SnapError::Other(format!(
+            "refusing untrusted path {}: owner is neither SYSTEM nor Administrators",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Apply a protected DACL directly on an already-opened handle (no path TOCTOU).
+fn apply_dacl_to_handle(handle: HANDLE, sddl: &str, path: &Path) -> Result<(), SnapError> {
+    let sd = OwnedSd::from_sddl(sddl)?;
+    let dacl = sd.dacl()?;
+    // SAFETY: `handle` has `WRITE_DAC`; `dacl` points inside live `sd`.
+    let status = unsafe {
+        SetSecurityInfo(
+            handle,
             SE_FILE_OBJECT,
             DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
             None,
             None,
-            Some(dacl as *const ACL),
+            Some(dacl),
             None,
         )
     };
     if status != ERROR_SUCCESS {
         return Err(SnapError::Win32 {
-            op: "SetNamedSecurityInfoW",
+            op: "SetSecurityInfo(DACL)",
             code: status.0,
-            message: format!("failed to set SYSTEM+Admins DACL on {}", path.display()),
+            message: format!("failed to set protected SYSTEM+Admins DACL on {}", path.display()),
         });
     }
     Ok(())
+}
+
+/// Create `dir` (and any missing parents) with `ADMIN_ONLY_SDDL` (`OICI`), or if `dir` already
+/// exists, open it with `FILE_FLAG_OPEN_REPARSE_POINT`, reject reparse points / non-directories,
+/// verify owner ∈ {SYSTEM, Administrators}, and enforce the protected `OICI` SYSTEM+Admins DACL
+/// on the open handle.
+pub fn ensure_secure_admin_dir(dir: &Path) -> Result<(), SnapError> {
+    let sd = OwnedSd::from_sddl(ADMIN_ONLY_SDDL)?;
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd.0.0,
+        bInheritHandle: BOOL(0),
+    };
+
+    // Create any missing ancestors top-down with the admin-only SECURITY_ATTRIBUTES rather than
+    // inheriting weak ACLs from `C:\ProgramData`.
+    let mut ancestors: Vec<&Path> = Vec::new();
+    let mut cur = Some(dir);
+    while let Some(p) = cur {
+        if p.as_os_str().is_empty() || std::fs::symlink_metadata(p).is_ok() {
+            break;
+        }
+        ancestors.push(p);
+        cur = p.parent();
+    }
+    for missing in ancestors.into_iter().rev() {
+        let wide = to_wide_null(&missing.to_string_lossy());
+        // SAFETY: `wide` is null-terminated; `sa` points to valid `sd`.
+        match unsafe { CreateDirectoryW(PCWSTR(wide.as_ptr()), Some(&sa)) } {
+            Ok(()) => {}
+            Err(e) if ((e.code().0 as u32) & 0xFFFF) == ERROR_ALREADY_EXISTS.0 => {}
+            Err(e) => {
+                return Err(SnapError::Win32 {
+                    op: "CreateDirectoryW",
+                    code: e.code().0 as u32,
+                    message: format!("{}: {}", missing.display(), e.message()),
+                });
+            }
+        }
+    }
+
+    // Open `dir` without following reparse points and validate + harden via the open handle.
+    let dir_wide = to_wide_null(&dir.to_string_lossy());
+    // SAFETY: `dir_wide` is null-terminated; opening directory handle without following reparse points.
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(dir_wide.as_ptr()),
+            (READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES).0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    }
+    .map_err(|e| SnapError::Win32 {
+        op: "CreateFileW(secure_dir)",
+        code: e.code().0 as u32,
+        message: format!("{}: {}", dir.display(), e.message()),
+    })?;
+    let guard = HandleGuard(handle);
+
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `guard.0` is an open handle; `info` is valid output memory.
+    unsafe { GetFileInformationByHandle(guard.0, &mut info) }.map_err(|e| SnapError::Win32 {
+        op: "GetFileInformationByHandle(secure_dir)",
+        code: e.code().0 as u32,
+        message: format!("{}: {}", dir.display(), e.message()),
+    })?;
+
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+        return Err(SnapError::InvalidPath(format!(
+            "refusing reparse point / junction at {}",
+            dir.display()
+        )));
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) == 0 {
+        return Err(SnapError::InvalidPath(format!(
+            "expected directory at {}",
+            dir.display()
+        )));
+    }
+
+    verify_handle_owner_admin_or_system(guard.0, dir)?;
+    apply_dacl_to_handle(guard.0, ADMIN_ONLY_SDDL, dir)?;
+    Ok(())
+}
+
+/// Read an existing registry file without following reparse points; when `verify_admin_owner` is
+/// `true`, verify the file is owned by LocalSystem or Builtin Administrators before reading.
+fn read_registry_file_no_reparse(
+    path: &Path,
+    verify_admin_owner: bool,
+) -> Result<Option<Vec<u8>>, SnapError> {
+    let wide = to_wide_null(&path.to_string_lossy());
+    // SAFETY: `wide` is null-terminated; opens existing file without following reparse points.
+    let handle = match unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            (FILE_GENERIC_READ | READ_CONTROL).0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    } {
+        Ok(h) => h,
+        Err(e) => {
+            let code = (e.code().0 as u32) & 0xFFFF;
+            if code == ERROR_FILE_NOT_FOUND.0 || code == ERROR_PATH_NOT_FOUND.0 {
+                return Ok(None);
+            }
+            return Err(SnapError::Win32 {
+                op: "CreateFileW(registry_read)",
+                code: e.code().0 as u32,
+                message: format!("{}: {}", path.display(), e.message()),
+            });
+        }
+    };
+
+    // SAFETY: `handle` is an owned Win32 handle from `CreateFileW`.
+    let mut file = unsafe { File::from_raw_handle(handle.0) };
+
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `handle` is alive inside `file`.
+    unsafe { GetFileInformationByHandle(handle, &mut info) }.map_err(|e| SnapError::Win32 {
+        op: "GetFileInformationByHandle(registry_read)",
+        code: e.code().0 as u32,
+        message: format!("{}: {}", path.display(), e.message()),
+    })?;
+
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+        return Err(SnapError::InvalidPath(format!(
+            "refusing reparse point / symlink at {}",
+            path.display()
+        )));
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
+        return Err(SnapError::InvalidPath(format!(
+            "expected registry file, found directory at {}",
+            path.display()
+        )));
+    }
+    if verify_admin_owner {
+        verify_handle_owner_admin_or_system(handle, path)?;
+    }
+
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
+}
+
+/// Create a brand-new temp file with `CREATE_NEW` + `FILE_FLAG_OPEN_REPARSE_POINT` (never
+/// following symlinks or overwriting pre-planted files), optionally applying a protected
+/// SYSTEM+Admins DACL at creation and on the open handle, then write and flush `data`.
+fn write_temp_file_secure(
+    path: &Path,
+    data: &[u8],
+    apply_admin_acl: bool,
+) -> Result<(), SnapError> {
+    let sd_opt = if apply_admin_acl {
+        Some(OwnedSd::from_sddl(ADMIN_ONLY_FILE_SDDL)?)
+    } else {
+        None
+    };
+    let sa = sd_opt.as_ref().map(|sd| SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd.0.0,
+        bInheritHandle: BOOL(0),
+    });
+
+    let access = if apply_admin_acl {
+        (FILE_GENERIC_WRITE | WRITE_DAC | READ_CONTROL).0
+    } else {
+        FILE_GENERIC_WRITE.0
+    };
+    let wide = to_wide_null(&path.to_string_lossy());
+    // SAFETY: `wide` is null-terminated; `CREATE_NEW` + `FILE_FLAG_OPEN_REPARSE_POINT` prevents
+    // symlink following or overwriting a pre-existing file.
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            access,
+            FILE_SHARE_READ,
+            sa.as_ref().map(|s| s as *const SECURITY_ATTRIBUTES),
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    }
+    .map_err(|e| SnapError::Win32 {
+        op: "CreateFileW(registry_tmp)",
+        code: e.code().0 as u32,
+        message: format!("{}: {}", path.display(), e.message()),
+    })?;
+
+    // SAFETY: `handle` is an owned Win32 handle from `CreateFileW`.
+    let mut file = unsafe { File::from_raw_handle(handle.0) };
+
+    if apply_admin_acl
+        && let Err(e) = apply_dacl_to_handle(handle, ADMIN_ONLY_FILE_SDDL, path)
+    {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(e);
+    }
+
+    if let Err(e) = file.write_all(data).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(SnapError::Io(e));
+    }
+    Ok(())
+}
+
+/// Apply the protected `SYSTEM + Administrators` DACL to a file or directory handle without
+/// following reparse points (uses `OICI` inheritance on directories).
+pub fn apply_admin_only_dacl(path: &Path) -> Result<(), SnapError> {
+    let wide = to_wide_null(&path.to_string_lossy());
+    // SAFETY: `wide` is null-terminated; `FILE_FLAG_OPEN_REPARSE_POINT` avoids symlink following.
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            (READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES).0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    }
+    .map_err(|e| SnapError::Win32 {
+        op: "CreateFileW(apply_admin_only_dacl)",
+        code: e.code().0 as u32,
+        message: format!("{}: {}", path.display(), e.message()),
+    })?;
+    let guard = HandleGuard(handle);
+
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `guard.0` is an open handle.
+    unsafe { GetFileInformationByHandle(guard.0, &mut info) }.map_err(|e| SnapError::Win32 {
+        op: "GetFileInformationByHandle(apply_admin_only_dacl)",
+        code: e.code().0 as u32,
+        message: format!("{}: {}", path.display(), e.message()),
+    })?;
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+        return Err(SnapError::InvalidPath(format!(
+            "refusing reparse point at {}",
+            path.display()
+        )));
+    }
+    let sddl = if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
+        ADMIN_ONLY_SDDL
+    } else {
+        ADMIN_ONLY_FILE_SDDL
+    };
+    apply_dacl_to_handle(guard.0, sddl, path)
 }
 
 /// Abstraction over VSS operations so `SnapshotManager` and `SnapChangeSource` can be tested
@@ -1228,6 +1592,74 @@ mod tests {
         assert!(mgr.list_own_snapshots().unwrap().is_empty());
 
         let _ = std::fs::remove_file(&reg_path);
+    }
+
+    #[test]
+    fn admin_sddl_uses_oici_and_owner_sid_check_allows_only_system_and_admins() {
+        use windows::Win32::Security::Authorization::ConvertStringSidToSidW;
+
+        assert!(ADMIN_ONLY_SDDL.contains("OICI"));
+        let dir_sd = OwnedSd::from_sddl(ADMIN_ONLY_SDDL).unwrap();
+        assert!(dir_sd.dacl().is_ok());
+        let file_sd = OwnedSd::from_sddl(ADMIN_ONLY_FILE_SDDL).unwrap();
+        assert!(file_sd.dacl().is_ok());
+
+        let check_sid = |sddl_sid: &str| -> bool {
+            let wide = to_wide_null(sddl_sid);
+            let mut psid = PSID::default();
+            // SAFETY: `wide` is null-terminated; `psid` is freed via LocalFree below.
+            unsafe { ConvertStringSidToSidW(PCWSTR(wide.as_ptr()), &mut psid) }.unwrap();
+            let allowed = is_admin_or_system_sid(psid);
+            // SAFETY: `psid` allocated by ConvertStringSidToSidW.
+            let _ = unsafe { LocalFree(Some(HLOCAL(psid.0))) };
+            allowed
+        };
+
+        assert!(check_sid("S-1-5-18")); // LocalSystem
+        assert!(check_sid("S-1-5-32-544")); // Builtin Administrators
+        assert!(!check_sid("S-1-5-32-545")); // Builtin Users
+        assert!(!check_sid("S-1-1-0")); // Everyone
+        assert!(!is_admin_or_system_sid(PSID::default()));
+    }
+
+    #[test]
+    fn registry_rejects_preexisting_temp_and_junction_directories() {
+        use std::process::Command;
+
+        let base = std::env::temp_dir().join(format!(
+            "sysundo-snap-sec-{}-{}",
+            std::process::id(),
+            crate::now_unix_ms()
+        ));
+        let real_dir = base.join("real");
+        let junction_dir = base.join("junc");
+        std::fs::create_dir_all(&real_dir).unwrap();
+
+        // `write_temp_file_secure` uses CREATE_NEW and must refuse to overwrite an existing file.
+        let existing_tmp = real_dir.join("preplanted.tmp");
+        std::fs::write(&existing_tmp, b"pre").unwrap();
+        assert!(write_temp_file_secure(&existing_tmp, b"new", false).is_err());
+        assert_eq!(std::fs::read(&existing_tmp).unwrap(), b"pre");
+
+        // Loading a directory as a registry file must fail.
+        assert!(SnapshotRegistry::load(&real_dir, false).is_err());
+
+        // `ensure_secure_admin_dir` must reject a directory junction (reparse point).
+        let status = Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction_dir.to_string_lossy(),
+                &real_dir.to_string_lossy(),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J failed");
+        assert!(ensure_secure_admin_dir(&junction_dir).is_err());
+
+        let _ = std::fs::remove_dir(&junction_dir);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// Elevated integration test: creates a real VSS client-accessible snapshot, lists it, and

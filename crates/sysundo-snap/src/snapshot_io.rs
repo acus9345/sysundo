@@ -1,18 +1,21 @@
 //! Streaming reader for files inside VSS snapshots, returning metadata and `CHUNK_BYTES`-sized
 //! chunks ready for the broker named-pipe protocol (`Response::FileMeta` + `Response::Chunk`).
-use crate::volumes::{VolumeInfo, map_path_to_snapshot, normalize_clean_path};
+use crate::volumes::{VolumeInfo, canonical_volume_key, map_path_to_snapshot, normalize_clean_path};
 use crate::{SnapError, to_wide_null};
 use std::fs::File;
 use std::io::Read;
 use std::os::windows::io::FromRawHandle;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use sysundo_core::protocol::{CHUNK_BYTES, Response};
 use sysundo_core::retention::MAX_PRE_IMAGE_BYTES;
 use sysundo_core::{SnapshotRef, denylist};
+use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS,
+    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_FLAG_SEQUENTIAL_SCAN, FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, GetFileInformationByHandle, OPEN_EXISTING,
+    FILE_SHARE_WRITE, GetFileInformationByHandle, GetFinalPathNameByHandleW, OPEN_EXISTING,
+    VOLUME_NAME_DOS, VOLUME_NAME_NT,
 };
 use windows::core::PCWSTR;
 
@@ -65,9 +68,14 @@ pub struct SnapshotFileReader {
 
 impl SnapshotFileReader {
     /// Open a user file inside `snapshot`, enforcing:
-    /// 1. Built-in `sysundo_core::denylist::path_denied` (ADR-006 / OS safety).
+    /// 1. Built-in `sysundo_core::denylist::path_denied` (ADR-006 / OS safety) on the normalized path.
     /// 2. Path traversal / ADS / wrong-volume rejection via `map_path_to_snapshot`.
-    /// 3. Optional maximum file size (`Some(MAX_PRE_IMAGE_BYTES)` by default).
+    /// 3. Non-reparse opening (`FILE_FLAG_OPEN_REPARSE_POINT`), rejecting reparse points and
+    ///    directories.
+    /// 4. Post-open final-path containment inside `snapshot.device` (`VOLUME_NAME_NT`) and a
+    ///    second `denylist::path_denied` check on the resolved volume path (blocking ancestor
+    ///    junctions and 8.3 short names).
+    /// 5. Optional maximum file size (`Some(MAX_PRE_IMAGE_BYTES)` by default).
     ///
     /// Pass `backup_semantics = true` only when the broker has already verified the caller's read
     /// permission via `AccessCheck` and the shadow device requires backup semantics.
@@ -86,7 +94,25 @@ impl SnapshotFileReader {
             });
         }
         let snap_path = map_path_to_snapshot(&clean, snapshot, volumes)?;
-        Self::open_path_unchecked(&snap_path, max_bytes, backup_semantics)
+
+        let snap_vol_key = canonical_volume_key(&snapshot.volume);
+        let volume_root = volumes
+            .iter()
+            .find(|v| canonical_volume_key(&v.volume_guid) == snap_vol_key)
+            .map(VolumeInfo::preferred_root)
+            .ok_or_else(|| {
+                SnapError::InvalidPath(format!(
+                    "snapshot volume {} not found among known volumes",
+                    snapshot.volume
+                ))
+            })?;
+
+        Self::open_internal(
+            &snap_path,
+            max_bytes,
+            backup_semantics,
+            Some((&snapshot.device, &volume_root)),
+        )
     }
 
     /// Open a user file inside `snapshot` with the default `MAX_PRE_IMAGE_BYTES` (50 MiB) cap.
@@ -106,18 +132,54 @@ impl SnapshotFileReader {
     }
 
     /// Open an already-resolved path (e.g. a snapshot hive path after broker policy/AccessCheck,
-    /// or a local file in tests) for metadata + chunked streaming.
+    /// or a local file in tests) for metadata + chunked streaming. Always opens with
+    /// `FILE_FLAG_OPEN_REPARSE_POINT` and rejects reparse points and directories.
     pub fn open_path_unchecked(
         path: &Path,
         max_bytes: Option<u64>,
         backup_semantics: bool,
     ) -> Result<Self, SnapError> {
+        Self::open_internal(path, max_bytes, backup_semantics, None)
+    }
+
+    /// Open a path with `FILE_FLAG_OPEN_REPARSE_POINT`, rejecting reparse points and directories,
+    /// and verify that the opened handle's final path stays strictly contained inside
+    /// `expected_root` (supporting both VSS shadow-copy device prefixes and regular directory roots).
+    pub fn open_contained_path(
+        path: &Path,
+        expected_root: &str,
+        volume_root_for_denylist: Option<&Path>,
+        max_bytes: Option<u64>,
+        backup_semantics: bool,
+    ) -> Result<Self, SnapError> {
+        let reader = Self::open_internal(path, max_bytes, backup_semantics, None)?;
+        let handle = HANDLE(std::os::windows::io::AsRawHandle::as_raw_handle(&reader.file));
+        let final_path = query_final_path_for_containment(handle, expected_root)?;
+        let rel = verify_final_path_contained(&final_path, expected_root)?;
+        if let Some(vol_root) = volume_root_for_denylist {
+            let reconstructed = vol_root.join(&rel);
+            if let Some(reason) = denylist::path_denied(&reconstructed) {
+                return Err(SnapError::Denied {
+                    path: reconstructed,
+                    reason,
+                });
+            }
+        }
+        Ok(reader)
+    }
+
+    fn open_internal(
+        path: &Path,
+        max_bytes: Option<u64>,
+        backup_semantics: bool,
+        shadow_containment: Option<(&str, &Path)>,
+    ) -> Result<Self, SnapError> {
         let wide = to_wide_null(&path.to_string_lossy());
-        let mut flags = FILE_FLAG_SEQUENTIAL_SCAN;
+        let mut flags = FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OPEN_REPARSE_POINT;
         if backup_semantics {
             flags |= FILE_FLAG_BACKUP_SEMANTICS;
         }
-        // SAFETY: `wide` is null-terminated; opening a read-only file handle.
+        // SAFETY: `wide` is null-terminated; opening a read-only handle without following reparse points.
         let handle = unsafe {
             CreateFileW(
                 PCWSTR(wide.as_ptr()),
@@ -146,11 +208,29 @@ impl SnapshotFileReader {
             message: format!("{}: {}", path.display(), e.message()),
         })?;
 
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+            return Err(SnapError::InvalidPath(format!(
+                "refusing reparse point / symlink: {}",
+                path.display()
+            )));
+        }
         if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
             return Err(SnapError::InvalidPath(format!(
                 "cannot stream directory as file: {}",
                 path.display()
             )));
+        }
+
+        if let Some((snapshot_device, volume_root)) = shadow_containment {
+            let final_path = query_final_path_for_containment(handle, snapshot_device)?;
+            let rel = verify_final_path_contained(&final_path, snapshot_device)?;
+            let reconstructed = volume_root.join(&rel);
+            if let Some(reason) = denylist::path_denied(&reconstructed) {
+                return Err(SnapError::Denied {
+                    path: reconstructed,
+                    reason,
+                });
+            }
         }
 
         let size = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
@@ -249,10 +329,85 @@ impl Iterator for SnapshotFileReader {
     }
 }
 
+fn is_nt_or_shadow_prefix(root: &str) -> bool {
+    let lower = root.replace('/', "\\").to_ascii_lowercase();
+    lower.starts_with(r"\\?\globalroot\") || lower.starts_with(r"\device\")
+}
+
+fn query_final_path_for_containment(handle: HANDLE, expected_root: &str) -> Result<String, SnapError> {
+    let flags = if is_nt_or_shadow_prefix(expected_root) {
+        VOLUME_NAME_NT
+    } else {
+        VOLUME_NAME_DOS
+    };
+    let mut buf = vec![0u16; 512];
+    loop {
+        // SAFETY: `handle` is an open file handle and `buf` is writable.
+        let len = unsafe { GetFinalPathNameByHandleW(handle, &mut buf, flags) };
+        if len == 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(SnapError::Win32 {
+                op: "GetFinalPathNameByHandleW",
+                code: err.raw_os_error().unwrap_or(0) as u32,
+                message: err.to_string(),
+            });
+        }
+        if (len as usize) < buf.len() {
+            return Ok(String::from_utf16_lossy(&buf[..len as usize]));
+        }
+        buf.resize(len as usize + 1, 0);
+    }
+}
+
+/// Normalize a Win32/NT path prefix for containment comparisons: strips `\\?\`, `GLOBALROOT`, and
+/// leading/trailing backslashes while converting `/` to `\`.
+fn canonical_containment_path(s: &str) -> String {
+    let replaced = s.replace('/', "\\");
+    let rest = replaced.strip_prefix(r"\\?\").unwrap_or(&replaced);
+    let rest = if rest.len() >= 10 && rest[..10].eq_ignore_ascii_case("GLOBALROOT") {
+        &rest[10..]
+    } else {
+        rest
+    };
+    rest.trim_matches('\\').to_string()
+}
+
+/// Verify that `final_path` (from `GetFinalPathNameByHandleW`) lies strictly inside
+/// `expected_root` (enforcing a `\` component boundary) and return the relative path within
+/// `expected_root`.
+pub(crate) fn verify_final_path_contained(
+    final_path: &str,
+    expected_root: &str,
+) -> Result<PathBuf, SnapError> {
+    let final_norm = canonical_containment_path(final_path);
+    let root_norm = canonical_containment_path(expected_root);
+    if root_norm.is_empty() {
+        return Err(SnapError::InvalidPath("empty containment root".into()));
+    }
+    let final_lower = final_norm.to_ascii_lowercase();
+    let root_lower = root_norm.to_ascii_lowercase();
+
+    if final_lower.starts_with(&root_lower)
+        && final_norm.as_bytes().get(root_norm.len()) == Some(&b'\\')
+    {
+        let rel = final_norm[root_norm.len() + 1..].trim_start_matches('\\');
+        if rel.is_empty() {
+            return Err(SnapError::InvalidPath(format!(
+                "resolved path {final_path} points to root itself"
+            )));
+        }
+        return Ok(PathBuf::from(rel));
+    }
+    Err(SnapError::InvalidPath(format!(
+        "resolved path {final_path} escapes containment root {expected_root}"
+    )))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
+    use std::process::Command;
 
     fn temp_file(tag: &str, data: &[u8]) -> PathBuf {
         let mut p = std::env::temp_dir();
@@ -367,5 +522,101 @@ mod tests {
                 "expected refusal for {bypass}"
             );
         }
+    }
+
+    #[test]
+    fn verifies_shadow_copy_nt_containment_and_prefix_boundaries() {
+        let shadow = r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy7";
+        let rel = verify_final_path_contained(
+            r"\Device\HarddiskVolumeShadowCopy7\Users\User\notes.md",
+            shadow,
+        )
+        .unwrap();
+        assert_eq!(rel, PathBuf::from(r"Users\User\notes.md"));
+
+        // Different shadow copy sharing numeric prefix (7 vs 70) must be rejected.
+        assert!(
+            verify_final_path_contained(
+                r"\Device\HarddiskVolumeShadowCopy70\Users\User\notes.md",
+                shadow,
+            )
+            .is_err()
+        );
+
+        // Escape to live volume (e.g. via directory junction inside snapshot) must be rejected.
+        assert!(
+            verify_final_path_contained(
+                r"\Device\HarddiskVolume3\Windows\System32\config\SAM",
+                shadow,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_directories_and_ancestor_junction_escapes() {
+        let base = std::env::temp_dir().join(format!(
+            "sysundo-snap-contain-{}-{}",
+            std::process::id(),
+            crate::now_unix_ms()
+        ));
+        let inside = base.join("inside");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let ok_file = inside.join("ok.txt");
+        std::fs::write(&ok_file, b"ok").unwrap();
+        let outside_file = outside.join("secret.txt");
+        std::fs::write(&outside_file, b"secret").unwrap();
+
+        // Opening a directory must fail even with backup_semantics = true.
+        assert!(SnapshotFileReader::open_path_unchecked(&inside, Some(1024), true).is_err());
+
+        // Real file inside root succeeds with containment check.
+        let inside_str = inside.to_string_lossy().to_string();
+        let reader = SnapshotFileReader::open_contained_path(
+            &ok_file,
+            &inside_str,
+            None,
+            Some(1024),
+            false,
+        )
+        .unwrap();
+        assert_eq!(reader.meta().size, 2);
+        drop(reader);
+
+        // Create a real NTFS directory junction `inside\escape -> outside` (works unelevated).
+        let junction = inside.join("escape");
+        let status = Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction.to_string_lossy(),
+                &outside.to_string_lossy(),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J failed");
+
+        // Opening the junction itself must be rejected as a reparse point.
+        assert!(SnapshotFileReader::open_path_unchecked(&junction, Some(1024), true).is_err());
+
+        // Opening a file THROUGH the junction escapes `inside` and must be rejected!
+        let escaped_file = junction.join("secret.txt");
+        let err = SnapshotFileReader::open_contained_path(
+            &escaped_file,
+            &inside_str,
+            None,
+            Some(1024),
+            false,
+        )
+        .err()
+        .unwrap();
+        assert!(matches!(err, SnapError::InvalidPath(_)));
+
+        let _ = std::fs::remove_dir(&junction);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
