@@ -222,7 +222,11 @@ impl<S: Store> Restorer for RegRestorer<S> {
                 ChangeKind::Modified | ChangeKind::Deleted,
             ) => match self.resolve_pre_image_value(checkpoint, *hive, key, name)? {
                 Some(data) => {
-                    if reg_data_byte_len(&data) > self.max_pre_image_bytes {
+                    let encoded = serde_json::to_vec(&data)
+                        .map_err(|e| format!("encode reg value pre-image failed: {e}"))?;
+                    if reg_data_byte_len(&data) > self.max_pre_image_bytes
+                        || encoded.len() as u64 > self.max_pre_image_bytes
+                    {
                         let reason = format!(
                             "over {} MB",
                             self.max_pre_image_bytes / (1024 * 1024)
@@ -233,7 +237,8 @@ impl<S: Store> Restorer for RegRestorer<S> {
                             Some(reason),
                         )
                     } else {
-                        (RestoreAction::SetRegValue { data }, Class::Exact, None)
+                        let hash = self.store.put(&encoded)?;
+                        (RestoreAction::SetRegValue { from: hash }, Class::Exact, None)
                     }
                 }
                 None => {
@@ -356,7 +361,7 @@ impl<S: Store> Restorer for RegRestorer<S> {
                 redo: None,
             },
 
-            RestoreAction::SetRegValue { data } => {
+            RestoreAction::SetRegValue { from } => {
                 let Target::RegValue { hive, key, name } = &step.change.target else {
                     return StepReport {
                         target,
@@ -367,7 +372,21 @@ impl<S: Store> Restorer for RegRestorer<S> {
                     };
                 };
 
-                if reg_data_byte_len(data) > self.max_pre_image_bytes {
+                let data: RegData = match self.store.get(from).and_then(|bytes| {
+                    serde_json::from_slice(&bytes)
+                        .map_err(|e| format!("decode reg value blob {from} failed: {e}"))
+                }) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        return StepReport {
+                            target,
+                            outcome: StepOutcome::Failed(e),
+                            redo: None,
+                        };
+                    }
+                };
+
+                if reg_data_byte_len(&data) > self.max_pre_image_bytes {
                     return StepReport {
                         target,
                         outcome: StepOutcome::Refused(format!(
@@ -378,26 +397,23 @@ impl<S: Store> Restorer for RegRestorer<S> {
                     };
                 }
 
-                // Capture current value for redo before overwriting.
+                // Capture current value as a content-addressed redo blob before overwriting.
                 let redo = match read_single_value(*hive, key, name) {
-                    Ok(Some(existing)) => {
-                        if reg_data_byte_len(&existing) > self.max_pre_image_bytes {
-                            if self.no_redo {
-                                None
-                            } else {
-                                return StepReport {
-                                    target,
-                                    outcome: StepOutcome::Refused(format!(
-                                        "current registry value exceeds {} MB redo cap",
-                                        self.max_pre_image_bytes / (1024 * 1024)
-                                    )),
-                                    redo: None,
-                                };
-                            }
-                        } else {
-                            Some(PreImage::Reg(existing))
+                    Ok(Some(existing)) => match save_reg_value_redo_blob(
+                        self.store.as_ref(),
+                        &existing,
+                        self.max_pre_image_bytes,
+                        self.no_redo,
+                    ) {
+                        Ok(r) => r,
+                        Err(reason) => {
+                            return StepReport {
+                                target,
+                                outcome: StepOutcome::Refused(reason),
+                                redo: None,
+                            };
                         }
-                    }
+                    },
                     Ok(None) => Some(PreImage::Absent),
                     Err(e) => {
                         return StepReport {
@@ -408,7 +424,7 @@ impl<S: Store> Restorer for RegRestorer<S> {
                     }
                 };
 
-                match write_single_value(*hive, key, name, data) {
+                match write_single_value(*hive, key, name, &data) {
                     Ok(()) => StepReport {
                         target,
                         outcome: StepOutcome::Done,
@@ -434,24 +450,21 @@ impl<S: Store> Restorer for RegRestorer<S> {
                 };
 
                 let redo = match read_single_value(*hive, key, name) {
-                    Ok(Some(existing)) => {
-                        if reg_data_byte_len(&existing) > self.max_pre_image_bytes {
-                            if self.no_redo {
-                                None
-                            } else {
-                                return StepReport {
-                                    target,
-                                    outcome: StepOutcome::Refused(format!(
-                                        "current registry value exceeds {} MB redo cap",
-                                        self.max_pre_image_bytes / (1024 * 1024)
-                                    )),
-                                    redo: None,
-                                };
-                            }
-                        } else {
-                            Some(PreImage::Reg(existing))
+                    Ok(Some(existing)) => match save_reg_value_redo_blob(
+                        self.store.as_ref(),
+                        &existing,
+                        self.max_pre_image_bytes,
+                        self.no_redo,
+                    ) {
+                        Ok(r) => r,
+                        Err(reason) => {
+                            return StepReport {
+                                target,
+                                outcome: StepOutcome::Refused(reason),
+                                redo: None,
+                            };
                         }
-                    }
+                    },
                     Ok(None) => {
                         return StepReport {
                             target,
@@ -570,6 +583,91 @@ impl<S: Store> Restorer for RegRestorer<S> {
                 }
             }
 
+            RestoreAction::RestoreRegKey { from } => {
+                let Target::RegKey { hive, key } = &step.change.target else {
+                    return StepReport {
+                        target,
+                        outcome: StepOutcome::Failed(
+                            "RestoreRegKey requires Target::RegKey".to_string(),
+                        ),
+                        redo: None,
+                    };
+                };
+
+                let subtree: RegSubtreeExport = match self.store.get(from).and_then(|bytes| {
+                    serde_json::from_slice(&bytes)
+                        .map_err(|e| format!("decode RegSubtreeExport blob {from} failed: {e}"))
+                }) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return StepReport {
+                            target,
+                            outcome: StepOutcome::Failed(e),
+                            redo: None,
+                        };
+                    }
+                };
+
+                // Verify subtree integrity: matching hive, every key within target key, and
+                // zero denylist hits (blocks tampered-blob escape).
+                if subtree.hive != *hive {
+                    return StepReport {
+                        target,
+                        outcome: StepOutcome::Refused(
+                            "subtree blob hive does not match target hive".to_string(),
+                        ),
+                        redo: None,
+                    };
+                }
+                let target_norm = denylist::normalize_reg_key(key);
+                if target_norm.is_empty() {
+                    return StepReport {
+                        target,
+                        outcome: StepOutcome::Refused(
+                            "refusing to restore hive root".to_string(),
+                        ),
+                        redo: None,
+                    };
+                }
+                for subkey in subtree.keys.keys() {
+                    if let Some(why) = denylist::reg_denied(*hive, subkey) {
+                        return StepReport {
+                            target,
+                            outcome: StepOutcome::Refused(format!("denied: {why}")),
+                            redo: None,
+                        };
+                    }
+                    let sub_norm = denylist::normalize_reg_key(subkey);
+                    let within = sub_norm == target_norm
+                        || sub_norm
+                            .strip_prefix(&target_norm)
+                            .is_some_and(|rest| rest.starts_with('\\'));
+                    if !within {
+                        return StepReport {
+                            target,
+                            outcome: StepOutcome::Refused(format!(
+                                "subtree blob key `{subkey}` escapes target `{key}`"
+                            )),
+                            redo: None,
+                        };
+                    }
+                }
+
+                let existed = key_exists(*hive, key).unwrap_or(false);
+                match crate::export::restore_reg_subtree(&subtree) {
+                    Ok(()) => StepReport {
+                        target,
+                        outcome: StepOutcome::Done,
+                        redo: if existed { None } else { Some(PreImage::Absent) },
+                    },
+                    Err(e) => StepReport {
+                        target,
+                        outcome: StepOutcome::Failed(e),
+                        redo: None,
+                    },
+                }
+            }
+
             other => StepReport {
                 target,
                 outcome: StepOutcome::Failed(format!(
@@ -579,6 +677,27 @@ impl<S: Store> Restorer for RegRestorer<S> {
             },
         }
     }
+}
+
+fn save_reg_value_redo_blob(
+    store: &dyn Store,
+    existing: &RegData,
+    max_bytes: u64,
+    no_redo: bool,
+) -> Result<Option<PreImage>> {
+    let bytes =
+        serde_json::to_vec(existing).map_err(|e| format!("serialize RegData redo failed: {e}"))?;
+    if reg_data_byte_len(existing) > max_bytes || bytes.len() as u64 > max_bytes {
+        if no_redo {
+            return Ok(None);
+        }
+        return Err(format!(
+            "current registry value exceeds {} MB redo cap",
+            max_bytes / (1024 * 1024)
+        ));
+    }
+    let hash = store.put(&bytes)?;
+    Ok(Some(PreImage::RegBlob(hash)))
 }
 
 fn save_subtree_redo_blob(

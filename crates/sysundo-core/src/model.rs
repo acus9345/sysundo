@@ -158,7 +158,9 @@ pub enum PreImage {
     Snapshot { snapshot: String, path: PathBuf },
     /// Content-addressed blob in the store.
     Blob(BlobHash),
-    Reg(RegData),
+    /// Content-addressed JSON-serialized `RegData` blob in the store (no plaintext registry values
+    /// in plans or journals).
+    RegBlob(BlobHash),
     /// The target did not exist at the checkpoint.
     Absent,
 }
@@ -170,10 +172,13 @@ pub enum RestoreAction {
     /// Created since the checkpoint: send to the Recycle Bin (never deleted outright).
     Recycle,
     MakeDir,
-    SetRegValue { data: RegData },
+    /// Write a registry value whose JSON-serialized `RegData` lives in the blob store.
+    SetRegValue { from: BlobHash },
     DeleteRegValue,
     /// Key created since the checkpoint: export to a redo blob, then delete.
     DeleteRegKey,
+    /// Recreate a registry key subtree from a content-addressed `RegSubtreeExport` blob.
+    RestoreRegKey { from: BlobHash },
     /// `SetWindowPlacement` + `SetWindowPos(SWP_NOACTIVATE | SWP_NOZORDER)`; never activates (ADR-008).
     PlaceWindow { rect: (i32, i32, i32, i32), show_cmd: u32 },
     SetClipboard { from: BlobHash },

@@ -18,9 +18,16 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, UNIX_EPOCH};
 
 const MS_PER_DAY: u128 = 86_400_000;
 const STREAM_BUF_SIZE: usize = 64 * 1024;
+const MAX_INDEX_JSON_DEPTH: usize = 32;
+
+/// Default grace window for background startup GC: unreferenced blobs younger than this are
+/// preserved so concurrent in-flight checkpoints/applies cannot have their newly written blobs
+/// swept before `save_checkpoint` / `record` runs. Explicit `Store::gc()` uses 0 ms grace.
+pub const DEFAULT_GC_GRACE_MS: u128 = 10 * 60 * 1000;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -87,11 +94,11 @@ impl JournalEntry {
         }
     }
 
-    fn referenced_blobs<'a>(&'a self, out: &mut HashSet<&'a str>) {
+    fn referenced_blobs(&self, out: &mut HashSet<String>) {
         if let JournalEntry::Apply { reports, .. } = self {
             for r in reports {
-                if let Some(PreImage::Blob(hash)) = &r.redo {
-                    out.insert(hash.as_str());
+                if let Some(PreImage::Blob(hash) | PreImage::RegBlob(hash)) = &r.redo {
+                    out.insert(hash.clone());
                 }
             }
         }
@@ -385,6 +392,156 @@ impl FsStore {
         write_res
     }
 
+    /// Background GC (e.g., on CLI startup): enforces age and store-size limits while preserving
+    /// unreferenced blobs younger than `DEFAULT_GC_GRACE_MS` so concurrent in-flight captures or
+    /// applies cannot lose newly written blobs before their checkpoint/journal record is committed.
+    pub fn gc_background(&self) -> Result<u64> {
+        self.gc_with_grace(DEFAULT_GC_GRACE_MS)
+    }
+
+    /// Run retention GC, preserving any unreferenced blob whose modification time is within
+    /// `unreferenced_grace_ms` of `self.clock.now_ms()` (0 ms = sweep all unreferenced blobs).
+    pub fn gc_with_grace(&self, unreferenced_grace_ms: u128) -> Result<u64> {
+        let _lock = self.lock_exclusive()?;
+        let now_ms = self.clock.now_ms();
+        let cutoff_ms = now_ms.saturating_sub(u128::from(self.limits.max_age_days) * MS_PER_DAY);
+        let mut freed = 0u64;
+
+        // Clean any orphaned temp files left behind by crashed writers (safe under exclusive lock).
+        for dir in [
+            self.blobs_dir(),
+            self.checkpoints_dir(),
+            self.plans_dir(),
+            self.journal_dir(),
+        ] {
+            for info in read_dir_entries(&dir)? {
+                if is_temp_name(&info.name) && fs::remove_file(&info.path).is_ok() {
+                    freed = freed.saturating_add(info.size);
+                }
+            }
+        }
+
+        // Phase 1: age-based eviction (> max_age_days).
+        let mut checkpoints = Vec::new();
+        for (info, cp) in self.load_checkpoints_unlocked()? {
+            if cp.at_ms < cutoff_ms {
+                remove_file_counting(&info.path, info.size, &mut freed)?;
+            } else {
+                checkpoints.push((info, cp));
+            }
+        }
+
+        let mut plans = Vec::new();
+        for (info, plan) in self.load_plans_unlocked()? {
+            if plan.created_ms < cutoff_ms {
+                remove_file_counting(&info.path, info.size, &mut freed)?;
+            } else {
+                plans.push((info, plan));
+            }
+        }
+
+        let mut journals = Vec::new();
+        for info in read_dir_entries(&self.journal_dir())? {
+            if is_temp_name(&info.name) || !info.name.ends_with(".jsonl") {
+                continue;
+            }
+            let all_entries = read_journal_file(&info.path)?;
+            let orig_len = all_entries.len();
+            let kept: Vec<JournalEntry> = all_entries
+                .into_iter()
+                .filter(|e| e.at_ms() >= cutoff_ms)
+                .collect();
+            if kept.is_empty() {
+                remove_file_counting(&info.path, info.size, &mut freed)?;
+            } else if kept.len() != orig_len {
+                let new_size = rewrite_journal_file(&self.journal_dir(), &info.path, &kept)?;
+                freed = freed.saturating_add(info.size.saturating_sub(new_size));
+                journals.push(JournalState {
+                    path: info.path,
+                    size_on_disk: new_size,
+                    entries: kept,
+                    dirty: false,
+                });
+            } else {
+                journals.push(JournalState {
+                    path: info.path,
+                    size_on_disk: info.size,
+                    entries: kept,
+                    dirty: false,
+                });
+            }
+        }
+
+        // Load current blob inventory and sweep unreferenced blobs (respecting grace window).
+        let blobs_dir = self.blobs_dir();
+        let mut blobs: HashMap<String, FileInfo> = HashMap::new();
+        for info in read_dir_entries(&blobs_dir)? {
+            if !is_temp_name(&info.name) {
+                blobs.insert(info.name.clone(), info);
+            }
+        }
+        sweep_unreferenced_blobs(
+            &blobs_dir,
+            &checkpoints,
+            &plans,
+            &journals,
+            &mut blobs,
+            now_ms,
+            unreferenced_grace_ms,
+            &mut freed,
+        )?;
+
+        // Phase 2: enforce total store size cap (evict oldest items until within max_store_bytes).
+        while compute_store_bytes(&checkpoints, &plans, &journals, &blobs)
+            > self.limits.max_store_bytes
+        {
+            let Some(victim) = pick_oldest_victim(&checkpoints, &plans, &journals) else {
+                break;
+            };
+            match victim {
+                Victim::Plan(idx) => {
+                    let (info, _) = plans.remove(idx);
+                    remove_file_counting(&info.path, info.size, &mut freed)?;
+                }
+                Victim::Checkpoint(idx) => {
+                    let (info, _) = checkpoints.remove(idx);
+                    remove_file_counting(&info.path, info.size, &mut freed)?;
+                }
+                Victim::JournalEntry { file_idx, entry_idx } => {
+                    let j = &mut journals[file_idx];
+                    j.entries.remove(entry_idx);
+                    j.dirty = true;
+                    if j.entries.is_empty() {
+                        let removed = journals.remove(file_idx);
+                        remove_file_counting(&removed.path, removed.size_on_disk, &mut freed)?;
+                    }
+                }
+            }
+            sweep_unreferenced_blobs(
+                &blobs_dir,
+                &checkpoints,
+                &plans,
+                &journals,
+                &mut blobs,
+                now_ms,
+                unreferenced_grace_ms,
+                &mut freed,
+            )?;
+        }
+
+        // Persist any journal files that had entries evicted in Phase 2.
+        for j in &mut journals {
+            if j.dirty {
+                let new_size = rewrite_journal_file(&self.journal_dir(), &j.path, &j.entries)?;
+                freed = freed.saturating_add(j.size_on_disk.saturating_sub(new_size));
+                j.size_on_disk = new_size;
+                j.dirty = false;
+            }
+        }
+
+        Ok(freed)
+    }
+
     fn load_checkpoints_unlocked(&self) -> Result<Vec<(FileInfo, Checkpoint)>> {
         let mut out = Vec::new();
         for info in read_dir_entries(&self.checkpoints_dir())? {
@@ -432,12 +589,14 @@ impl Store for FsStore {
             ));
         }
         let _lock = self.lock_shared()?;
+        let now_ms = self.clock.now_ms();
         let hash = sha256_hex(bytes);
         let dest = self.blobs_dir().join(&hash);
         if dest.is_file() {
+            touch_existing_blob(&dest, now_ms);
             return Ok(hash);
         }
-        atomic_write_blob(&self.blobs_dir(), &dest, bytes)?;
+        atomic_write_blob(&self.blobs_dir(), &dest, bytes, now_ms)?;
         Ok(hash)
     }
 
@@ -457,6 +616,7 @@ impl Store for FsStore {
         }
 
         let _lock = self.lock_shared()?;
+        let now_ms = self.clock.now_ms();
         let tmp_path = temp_path_in(&self.blobs_dir());
         let write_result: Result<BlobHash> = (|| {
             let mut tmp = File::create(&tmp_path)
@@ -484,6 +644,7 @@ impl Store for FsStore {
                     .map_err(|e| format!("write temp blob: {e}"))?;
             }
             tmp.flush().map_err(|e| format!("flush temp blob: {e}"))?;
+            stamp_modified(&tmp, now_ms);
             Ok(encode_hex(&hasher.finalize()))
         })();
 
@@ -498,9 +659,10 @@ impl Store for FsStore {
         let dest = self.blobs_dir().join(&hash);
         if dest.is_file() {
             let _ = fs::remove_file(&tmp_path);
+            touch_existing_blob(&dest, now_ms);
             return Ok(hash);
         }
-        finalize_blob_rename(&tmp_path, &dest)?;
+        finalize_blob_rename(&tmp_path, &dest, now_ms)?;
         Ok(hash)
     }
 
@@ -576,125 +738,7 @@ impl Store for FsStore {
     }
 
     fn gc(&self) -> Result<u64> {
-        let _lock = self.lock_exclusive()?;
-        let now_ms = self.clock.now_ms();
-        let cutoff_ms = now_ms.saturating_sub(u128::from(self.limits.max_age_days) * MS_PER_DAY);
-        let mut freed = 0u64;
-
-        // Clean any orphaned temp files left behind by crashed writers (safe under exclusive lock).
-        for dir in [
-            self.blobs_dir(),
-            self.checkpoints_dir(),
-            self.plans_dir(),
-            self.journal_dir(),
-        ] {
-            for info in read_dir_entries(&dir)? {
-                if is_temp_name(&info.name) && fs::remove_file(&info.path).is_ok() {
-                    freed = freed.saturating_add(info.size);
-                }
-            }
-        }
-
-        // Phase 1: age-based eviction (> max_age_days).
-        let mut checkpoints = Vec::new();
-        for (info, cp) in self.load_checkpoints_unlocked()? {
-            if cp.at_ms < cutoff_ms {
-                remove_file_counting(&info.path, info.size, &mut freed)?;
-            } else {
-                checkpoints.push((info, cp));
-            }
-        }
-
-        let mut plans = Vec::new();
-        for (info, plan) in self.load_plans_unlocked()? {
-            if plan.created_ms < cutoff_ms {
-                remove_file_counting(&info.path, info.size, &mut freed)?;
-            } else {
-                plans.push((info, plan));
-            }
-        }
-
-        let mut journals = Vec::new();
-        for info in read_dir_entries(&self.journal_dir())? {
-            if is_temp_name(&info.name) || !info.name.ends_with(".jsonl") {
-                continue;
-            }
-            let all_entries = read_journal_file(&info.path)?;
-            let orig_len = all_entries.len();
-            let kept: Vec<JournalEntry> = all_entries
-                .into_iter()
-                .filter(|e| e.at_ms() >= cutoff_ms)
-                .collect();
-            if kept.is_empty() {
-                remove_file_counting(&info.path, info.size, &mut freed)?;
-            } else if kept.len() != orig_len {
-                let new_size = rewrite_journal_file(&self.journal_dir(), &info.path, &kept)?;
-                freed = freed.saturating_add(info.size.saturating_sub(new_size));
-                journals.push(JournalState {
-                    path: info.path,
-                    size_on_disk: new_size,
-                    entries: kept,
-                    dirty: false,
-                });
-            } else {
-                journals.push(JournalState {
-                    path: info.path,
-                    size_on_disk: info.size,
-                    entries: kept,
-                    dirty: false,
-                });
-            }
-        }
-
-        // Load current blob inventory and sweep unreferenced blobs.
-        let mut blobs: HashMap<String, FileInfo> = HashMap::new();
-        for info in read_dir_entries(&self.blobs_dir())? {
-            if !is_temp_name(&info.name) {
-                blobs.insert(info.name.clone(), info);
-            }
-        }
-        sweep_unreferenced_blobs(&checkpoints, &plans, &journals, &mut blobs, &mut freed)?;
-
-        // Phase 2: enforce total store size cap (evict oldest items until within max_store_bytes).
-        while compute_store_bytes(&checkpoints, &plans, &journals, &blobs)
-            > self.limits.max_store_bytes
-        {
-            let Some(victim) = pick_oldest_victim(&checkpoints, &plans, &journals) else {
-                break;
-            };
-            match victim {
-                Victim::Plan(idx) => {
-                    let (info, _) = plans.remove(idx);
-                    remove_file_counting(&info.path, info.size, &mut freed)?;
-                }
-                Victim::Checkpoint(idx) => {
-                    let (info, _) = checkpoints.remove(idx);
-                    remove_file_counting(&info.path, info.size, &mut freed)?;
-                }
-                Victim::JournalEntry { file_idx, entry_idx } => {
-                    let j = &mut journals[file_idx];
-                    j.entries.remove(entry_idx);
-                    j.dirty = true;
-                    if j.entries.is_empty() {
-                        let removed = journals.remove(file_idx);
-                        remove_file_counting(&removed.path, removed.size_on_disk, &mut freed)?;
-                    }
-                }
-            }
-            sweep_unreferenced_blobs(&checkpoints, &plans, &journals, &mut blobs, &mut freed)?;
-        }
-
-        // Persist any journal files that had entries evicted in Phase 2.
-        for j in &mut journals {
-            if j.dirty {
-                let new_size = rewrite_journal_file(&self.journal_dir(), &j.path, &j.entries)?;
-                freed = freed.saturating_add(j.size_on_disk.saturating_sub(new_size));
-                j.size_on_disk = new_size;
-                j.dirty = false;
-            }
-        }
-
-        Ok(freed)
+        self.gc_with_grace(0)
     }
 }
 
@@ -718,6 +762,7 @@ struct FileInfo {
     name: String,
     path: PathBuf,
     size: u64,
+    modified_ms: Option<u128>,
 }
 
 struct JournalState {
@@ -742,6 +787,20 @@ fn temp_path_in(dir: &Path) -> PathBuf {
     dir.join(format!(".tmp-{}-{seq}", std::process::id()))
 }
 
+fn stamp_modified(file: &File, now_ms: u128) {
+    if let Ok(ms) = u64::try_from(now_ms)
+        && let Some(ts) = UNIX_EPOCH.checked_add(Duration::from_millis(ms))
+    {
+        let _ = file.set_modified(ts);
+    }
+}
+
+fn touch_existing_blob(path: &Path, now_ms: u128) {
+    if let Ok(file) = OpenOptions::new().write(true).open(path) {
+        stamp_modified(&file, now_ms);
+    }
+}
+
 fn atomic_write(dir: &Path, dest: &Path, bytes: &[u8]) -> Result<()> {
     let tmp = temp_path_in(dir);
     let write_res = (|| -> std::io::Result<()> {
@@ -761,29 +820,31 @@ fn atomic_write(dir: &Path, dest: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn atomic_write_blob(dir: &Path, dest: &Path, bytes: &[u8]) -> Result<()> {
+fn atomic_write_blob(dir: &Path, dest: &Path, bytes: &[u8], now_ms: u128) -> Result<()> {
     let tmp = temp_path_in(dir);
     let write_res = (|| -> std::io::Result<()> {
         let mut f = File::create(&tmp)?;
         f.write_all(bytes)?;
         f.flush()?;
+        stamp_modified(&f, now_ms);
         Ok(())
     })();
     if let Err(e) = write_res {
         let _ = fs::remove_file(&tmp);
         return Err(format!("write temp blob {}: {e}", tmp.display()));
     }
-    finalize_blob_rename(&tmp, dest)
+    finalize_blob_rename(&tmp, dest, now_ms)
 }
 
-fn finalize_blob_rename(tmp: &Path, dest: &Path) -> Result<()> {
+fn finalize_blob_rename(tmp: &Path, dest: &Path, now_ms: u128) -> Result<()> {
     match fs::rename(tmp, dest) {
         Ok(()) => Ok(()),
         Err(e) => {
             let _ = fs::remove_file(tmp);
             // Content-addressed blobs are immutable: if another writer beat us to the same hash,
-            // that write succeeded and we can keep it.
+            // that write succeeded and we refresh its mtime for the grace window.
             if dest.is_file() {
+                touch_existing_blob(dest, now_ms);
                 Ok(())
             } else {
                 Err(format!("commit blob {}: {e}", dest.display()))
@@ -803,11 +864,17 @@ fn read_dir_entries(dir: &Path) -> Result<Vec<FileInfo>> {
         if !meta.is_file() {
             continue;
         }
+        let modified_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis());
         let name = entry.file_name().to_string_lossy().into_owned();
         out.push(FileInfo {
             name,
             path: entry.path(),
             size: meta.len(),
+            modified_ms,
         });
     }
     Ok(out)
@@ -848,31 +915,60 @@ fn remove_file_counting(path: &Path, size: u64, freed: &mut u64) -> Result<()> {
     Ok(())
 }
 
-fn collect_referenced_blobs<'a>(
-    checkpoints: &'a [(FileInfo, Checkpoint)],
-    plans: &'a [(FileInfo, Plan)],
-    journals: &'a [JournalState],
-) -> HashSet<&'a str> {
+fn collect_referenced_blobs(
+    blobs_dir: &Path,
+    checkpoints: &[(FileInfo, Checkpoint)],
+    plans: &[(FileInfo, Plan)],
+    journals: &[JournalState],
+) -> HashSet<String> {
     let mut refs = HashSet::new();
+    let mut index_blobs = HashSet::new();
+
     for (_, cp) in checkpoints {
         for (_, hash) in &cp.manifests {
-            refs.insert(hash.as_str());
+            refs.insert(hash.clone());
+            index_blobs.insert(hash.as_str());
         }
         if let Some(hash) = &cp.registry {
-            refs.insert(hash.as_str());
+            refs.insert(hash.clone());
+            index_blobs.insert(hash.as_str());
         }
         if let Some(hash) = &cp.app_state {
-            refs.insert(hash.as_str());
+            refs.insert(hash.clone());
+            index_blobs.insert(hash.as_str());
         }
     }
+
+    // Traverse indirect blob hashes inside live index blobs (`Manifest.entries[*].blob`,
+    // `RegistryExport.keys[*].blob`, `AppStateSnapshot.clipboard.blob`, etc.) using a streaming
+    // serde visitor so large registry exports don't build a DOM tree in memory.
+    for index_hash in index_blobs {
+        if !is_valid_hash(index_hash) {
+            continue;
+        }
+        let path = blobs_dir.join(index_hash);
+        if let Ok(file) = File::open(&path) {
+            let reader = BufReader::new(file);
+            let mut de = serde_json::Deserializer::from_reader(reader);
+            let seed = BlobRefSeed {
+                out: &mut refs,
+                collect_strings: false,
+                depth: 0,
+            };
+            let _ = serde::de::DeserializeSeed::deserialize(seed, &mut de);
+        }
+    }
+
     for (_, plan) in plans {
         for step in &plan.steps {
             match &step.action {
                 RestoreAction::WriteFile {
-                    from: PreImage::Blob(hash),
+                    from: PreImage::Blob(hash) | PreImage::RegBlob(hash),
                 }
+                | RestoreAction::SetRegValue { from: hash }
+                | RestoreAction::RestoreRegKey { from: hash }
                 | RestoreAction::SetClipboard { from: hash } => {
-                    refs.insert(hash.as_str());
+                    refs.insert(hash.clone());
                 }
                 _ => {}
             }
@@ -880,7 +976,7 @@ fn collect_referenced_blobs<'a>(
                 hash: Some(hash), ..
             } = &step.now
             {
-                refs.insert(hash.as_str());
+                refs.insert(hash.clone());
             }
         }
     }
@@ -892,21 +988,143 @@ fn collect_referenced_blobs<'a>(
     refs
 }
 
+struct BlobRefSeed<'a> {
+    out: &'a mut HashSet<String>,
+    collect_strings: bool,
+    depth: usize,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for BlobRefSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> std::result::Result<(), D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for BlobRefSeed<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("any JSON value")
+    }
+
+    fn visit_bool<E>(self, _v: bool) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E>(self, _v: i64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_i128<E>(self, _v: i128) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E>(self, _v: u64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_u128<E>(self, _v: u128) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E>(self, _v: f64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_unit<E>(self) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_none<E>(self) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_some<D>(self, deserializer: D) -> std::result::Result<(), D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+    fn visit_str<E>(self, v: &str) -> std::result::Result<(), E> {
+        if self.collect_strings && is_valid_hash(v) {
+            self.out.insert(v.to_owned());
+        }
+        Ok(())
+    }
+    fn visit_string<E>(self, v: String) -> std::result::Result<(), E> {
+        if self.collect_strings && is_valid_hash(&v) {
+            self.out.insert(v);
+        }
+        Ok(())
+    }
+    fn visit_seq<A>(self, mut seq: A) -> std::result::Result<(), A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        let next_depth = self.depth.saturating_add(1);
+        while next_depth <= MAX_INDEX_JSON_DEPTH
+            && seq
+                .next_element_seed(BlobRefSeed {
+                    out: self.out,
+                    collect_strings: self.collect_strings,
+                    depth: next_depth,
+                })?
+                .is_some()
+        {}
+        // Drain remaining elements if depth cap exceeded so parser stays synchronized.
+        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+        Ok(())
+    }
+    fn visit_map<A>(self, mut map: A) -> std::result::Result<(), A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        let next_depth = self.depth.saturating_add(1);
+        while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+            if next_depth > MAX_INDEX_JSON_DEPTH {
+                let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                continue;
+            }
+            let collect = key == "blob" || key == "blobs";
+            map.next_value_seed(BlobRefSeed {
+                out: self.out,
+                collect_strings: collect,
+                depth: next_depth,
+            })?;
+        }
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn sweep_unreferenced_blobs(
+    blobs_dir: &Path,
     checkpoints: &[(FileInfo, Checkpoint)],
     plans: &[(FileInfo, Plan)],
     journals: &[JournalState],
     blobs: &mut HashMap<String, FileInfo>,
+    now_ms: u128,
+    unreferenced_grace_ms: u128,
     freed: &mut u64,
 ) -> Result<()> {
-    let referenced: HashSet<String> = collect_referenced_blobs(checkpoints, plans, journals)
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
+    let referenced = collect_referenced_blobs(blobs_dir, checkpoints, plans, journals);
     let dead: Vec<String> = blobs
-        .keys()
-        .filter(|hash| !referenced.contains(*hash))
-        .cloned()
+        .iter()
+        .filter(|(hash, info)| {
+            if referenced.contains(hash.as_str()) {
+                return false;
+            }
+            if unreferenced_grace_ms > 0 {
+                // Keep recently written (or future-timestamped) unreferenced blobs during
+                // background GC so concurrent captures/applies can commit their references.
+                match info.modified_ms {
+                    None => return false,
+                    Some(m) if m > now_ms || now_ms.saturating_sub(m) < unreferenced_grace_ms => {
+                        return false;
+                    }
+                    Some(_) => {}
+                }
+            }
+            true
+        })
+        .map(|(hash, _)| hash.clone())
         .collect();
     for hash in dead {
         if let Some(info) = blobs.remove(&hash) {
@@ -1349,5 +1567,209 @@ mod tests {
         rx.recv_timeout(Duration::from_secs(2))
             .expect("shared lock should succeed once exclusive lock is dropped");
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn gc_preserves_indirect_blobs_inside_manifests_registry_and_app_state() {
+        let dir = TempDir::new("gc-indirect");
+        let day0 = 1_700_000_000_000u128;
+        let clock = FakeClock::new(day0);
+        let store = FsStore::open_with(dir.path(), clock.clone(), RetentionLimits::default()).unwrap();
+
+        // Write leaf blobs referenced indirectly by Manifest, RegistryExport, and AppStateSnapshot.
+        let file_blob = store.put(b"file pre-image bytes").unwrap();
+        let reg_key_blob = store.put(br#"{"key":"Software\\App","values":{}}"#).unwrap();
+        let clip_blob = store.put(b"clipboard bytes").unwrap();
+        let orphan_blob = store.put(b"unreferenced orphan").unwrap();
+
+        let manifest_json = serde_json::json!({
+            "root": "C:\\work",
+            "captured_ms": day0,
+            "entries": [
+                { "path": "C:\\work\\a.txt", "blob": file_blob, "too_large": false },
+                { "path": "C:\\work\\dir", "blob": null, "too_large": false }
+            ]
+        });
+        let manifest_hash = store
+            .put(&serde_json::to_vec(&manifest_json).unwrap())
+            .unwrap();
+
+        let reg_export_json = serde_json::json!({
+            "roots": [{ "hive": "Hkcu", "key": "Software\\App" }],
+            "keys": {
+                "hkcu:software\\app": { "hive": "Hkcu", "key": "Software\\App", "blob": reg_key_blob }
+            }
+        });
+        let reg_export_hash = store
+            .put(&serde_json::to_vec(&reg_export_json).unwrap())
+            .unwrap();
+
+        let app_state_json = serde_json::json!({
+            "windows": [],
+            "clipboard": { "blob": clip_blob, "total_bytes": 15, "oversized": false, "formats": ["CF_TEXT"] },
+            "processes": []
+        });
+        let app_state_hash = store
+            .put(&serde_json::to_vec(&app_state_json).unwrap())
+            .unwrap();
+
+        let mut cp = make_checkpoint(next_id_at(day0), Some("live"), day0, None);
+        cp.manifests = vec![(PathBuf::from(r"C:\work"), manifest_hash.clone())];
+        cp.registry = Some(reg_export_hash.clone());
+        cp.app_state = Some(app_state_hash.clone());
+        store.save_checkpoint(&cp).unwrap();
+
+        // Also test Plan + Journal RegBlob / RestoreRegKey / SetRegValue references.
+        let set_reg_blob = store.put(br#"{"Sz":"v0"}"#).unwrap();
+        let restore_key_blob = store.put(br#"{"hive":"Hkcu","root_key":"k","keys":{}}"#).unwrap();
+        let redo_reg_blob = store.put(br#"{"Sz":"v1"}"#).unwrap();
+        let plan = Plan {
+            id: next_id_at(day0 + 10),
+            checkpoint: cp.id.clone(),
+            created_ms: day0 + 10,
+            steps: vec![
+                PlanStep {
+                    change: Change {
+                        target: Target::RegValue {
+                            hive: Hive::Hkcu,
+                            key: r"Software\App".into(),
+                            name: "V".into(),
+                        },
+                        kind: ChangeKind::Modified,
+                        attribution: Attribution::Unattributed,
+                        first_ms: day0,
+                        last_ms: day0,
+                        drift_before_checkpoint: false,
+                    },
+                    action: RestoreAction::SetRegValue {
+                        from: set_reg_blob.clone(),
+                    },
+                    class: Class::Exact,
+                    now: Fingerprint::Unknown,
+                    blocked: None,
+                },
+                PlanStep {
+                    change: Change {
+                        target: Target::RegKey {
+                            hive: Hive::Hkcu,
+                            key: r"Software\App\Sub".into(),
+                        },
+                        kind: ChangeKind::Deleted,
+                        attribution: Attribution::Unattributed,
+                        first_ms: day0,
+                        last_ms: day0,
+                        drift_before_checkpoint: false,
+                    },
+                    action: RestoreAction::RestoreRegKey {
+                        from: restore_key_blob.clone(),
+                    },
+                    class: Class::Exact,
+                    now: Fingerprint::Unknown,
+                    blocked: None,
+                },
+            ],
+        };
+        store.save_plan(&plan).unwrap();
+        store
+            .record(
+                &plan,
+                &[StepReport {
+                    target: plan.steps[0].change.target.clone(),
+                    outcome: StepOutcome::Done,
+                    redo: Some(PreImage::RegBlob(redo_reg_blob.clone())),
+                }],
+            )
+            .unwrap();
+
+        // Explicit gc() while checkpoint/plan/journal are live MUST keep all indirect + reg blobs
+        // and only remove `orphan_blob`.
+        let _ = store.gc().unwrap();
+        assert!(store.has_blob(&manifest_hash));
+        assert!(store.has_blob(&file_blob));
+        assert!(store.has_blob(&reg_export_hash));
+        assert!(store.has_blob(&reg_key_blob));
+        assert!(store.has_blob(&app_state_hash));
+        assert!(store.has_blob(&clip_blob));
+        assert!(store.has_blob(&set_reg_blob));
+        assert!(store.has_blob(&restore_key_blob));
+        assert!(store.has_blob(&redo_reg_blob));
+        assert!(!store.has_blob(&orphan_blob));
+
+        // After > 7 days, checkpoint/plan/journal expire and ALL indirect + direct blobs are freed.
+        clock.advance_days(8);
+        let _ = store.gc().unwrap();
+        assert!(!store.has_blob(&file_blob));
+        assert!(!store.has_blob(&reg_key_blob));
+        assert!(!store.has_blob(&clip_blob));
+        assert!(!store.has_blob(&set_reg_blob));
+        assert!(!store.has_blob(&restore_key_blob));
+        assert!(!store.has_blob(&redo_reg_blob));
+    }
+
+    #[test]
+    fn gc_background_respects_grace_window_while_explicit_gc_sweeps_immediately() {
+        let dir = TempDir::new("gc-grace");
+        let t0 = 1_700_000_000_000u128;
+        let clock = FakeClock::new(t0);
+        let store = FsStore::open_with(dir.path(), clock.clone(), RetentionLimits::default()).unwrap();
+
+        let inflight = store.put(b"in-flight checkpoint blob").unwrap();
+
+        // 2 minutes later (< 10 min grace): background GC must keep the in-flight blob.
+        clock.set(t0 + 2 * 60 * 1000);
+        let freed_bg = store.gc_background().unwrap();
+        assert_eq!(freed_bg, 0);
+        assert!(store.has_blob(&inflight));
+
+        // Touching via dedup `put` refreshes the mtime at t0 + 9 min.
+        clock.set(t0 + 9 * 60 * 1000);
+        let dedup = store.put(b"in-flight checkpoint blob").unwrap();
+        assert_eq!(dedup, inflight);
+
+        // At t0 + 15 min (only 6 min after dedup touch): still protected by grace window.
+        clock.set(t0 + 15 * 60 * 1000);
+        assert_eq!(store.gc_background().unwrap(), 0);
+        assert!(store.has_blob(&inflight));
+
+        // At t0 + 20 min (11 min after touch): background GC sweeps it.
+        clock.set(t0 + 20 * 60 * 1000);
+        assert!(store.gc_background().unwrap() > 0);
+        assert!(!store.has_blob(&inflight));
+
+        // Explicit `store.gc()` (0 ms grace) sweeps a brand-new unreferenced blob immediately.
+        let orphan = store.put(b"immediate sweep").unwrap();
+        assert!(store.gc().unwrap() > 0);
+        assert!(!store.has_blob(&orphan));
+    }
+
+    #[test]
+    fn shared_transaction_lock_is_reentrant_for_writes_and_blocks_gc() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = TempDir::new("tx-lock");
+        let store = Arc::new(FsStore::open(dir.path()).unwrap());
+
+        // Hold a shared transaction lock while performing writes (`put` + `save_checkpoint`).
+        let tx_lock = store.lock_shared().unwrap();
+        let now = SystemClock.now_ms();
+        let h = store.put(b"tx blob").unwrap();
+        let cp = make_checkpoint(next_id_at(now), Some("tx"), now, Some(h.clone()));
+        store.save_checkpoint(&cp).unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let store_clone = Arc::clone(&store);
+        let handle = std::thread::spawn(move || {
+            let _ = store_clone.gc().unwrap();
+            tx.send(()).unwrap();
+        });
+
+        // Concurrent `gc()` must wait until the shared transaction lock is dropped.
+        assert!(rx.recv_timeout(Duration::from_millis(60)).is_err());
+        drop(tx_lock);
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("gc should proceed once shared transaction lock is dropped");
+        handle.join().unwrap();
+        assert!(store.has_blob(&h));
     }
 }

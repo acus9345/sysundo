@@ -20,6 +20,12 @@ pub trait Restorer {
     /// Turn a change into a step: pre-image, action, class, current fingerprint, block reason.
     fn plan_step(&self, checkpoint: &Checkpoint, change: &Change) -> Result<PlanStep>;
     fn fingerprint(&self, target: &Target) -> Result<Fingerprint>;
+    /// Optional non-overridable pre-apply block check (e.g., Restart Manager open-file check)
+    /// invoked by `apply_plan` before fingerprint drift comparison so locked files report their
+    /// holder instead of misleading drift.
+    fn check_apply_block(&self, _step: &PlanStep) -> Option<String> {
+        None
+    }
     /// Save the current state as a redo blob, then apply. Runs with the caller's own token.
     fn apply(&self, step: &PlanStep) -> StepReport;
 }
