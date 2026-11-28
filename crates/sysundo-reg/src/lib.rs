@@ -15,9 +15,10 @@ pub use export::{
     ExportKeyEntry, KeySnapshot, RegRootScope, RegSubtreeExport, RegistryExport, diff_export,
     diff_snapshot_key, export_scopes, export_subtree, restore_reg_subtree,
 };
-pub use restorer::{RegRestorer, RegSource};
+pub use restorer::{RegRestorer, RegSource, diff_tier_b_key_with};
 pub use snapshot::{
     CLIENT_PIPE_ACCESS, NoSnapshotRegReader, PipeSnapshotRegReader, SnapshotRegReader,
+    is_missing_key_error,
 };
 pub use win::{
     create_key, decode_reg_data, delete_key_tree, delete_single_value, encode_reg_data,

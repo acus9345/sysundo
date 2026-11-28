@@ -199,17 +199,18 @@ impl Planner for CorePlanner {
 }
 
 /// Phase ordering matching `sysundo_core::plan::step_sort_key` so patched `PlaceWindow` steps
-/// move from phase 8 (`Skip`) into phase 5 while preserving core's relative order in all phases.
+/// move from phase 8 (`Skip`) into phase 5 while preserving core's relative order in all phases
+/// (including renamed `Dir`s with `MakeDir` staying in phase 2 after renamed `File`s).
 fn redo_step_phase(step: &sysundo_core::model::PlanStep) -> u8 {
+    if matches!(step.action, RestoreAction::Skip) || matches!(step.class, Class::None(_)) {
+        return 8;
+    }
+    if matches!(step.change.kind, sysundo_core::model::ChangeKind::Renamed { .. }) {
+        return 2;
+    }
     match &step.action {
         RestoreAction::MakeDir => 0,
-        RestoreAction::WriteFile { .. } => {
-            if matches!(step.change.kind, sysundo_core::model::ChangeKind::Renamed { .. }) {
-                2
-            } else {
-                1
-            }
-        }
+        RestoreAction::WriteFile { .. } => 1,
         RestoreAction::Recycle => 3,
         RestoreAction::RestoreRegKey { .. }
         | RestoreAction::SetRegValue { .. }
@@ -359,5 +360,125 @@ mod tests {
             }
         );
         assert!(matches!(redo.steps[2].action, RestoreAction::SetClipboard { .. }));
+    }
+
+    #[test]
+    fn redo_plan_with_patched_window_keeps_renamed_dir_in_phase_two_after_renamed_file() {
+        use std::path::PathBuf;
+        use sysundo_core::model::{ChangeKind, Fingerprint, PlanStep};
+        use sysundo_core::store::FsStore;
+        use tempfile::tempdir;
+
+        let dir = tempdir().unwrap();
+        let store = FsStore::open(dir.path().to_path_buf()).unwrap();
+
+        let file_blob = store.put(b"renamed-file-after").unwrap();
+        let win_rec = WindowRecord {
+            image: "notepad.exe".into(),
+            class: "Notepad".into(),
+            title: "Draft".into(),
+            rect: (10, 20, 640, 480),
+            show_cmd: 1,
+        };
+        let win_blob = store.put(&serde_json::to_vec(&win_rec).unwrap()).unwrap();
+
+        let renamed_dir_new = Target::Dir {
+            path: PathBuf::from(r"C:\work\dir-new"),
+        };
+        let renamed_file_new = Target::File {
+            path: PathBuf::from(r"C:\work\dir-new\child.txt"),
+        };
+        let win_target = win_rec.target();
+
+        let original_plan = Plan {
+            id: "plan-ren-win".into(),
+            checkpoint: "cp-1".into(),
+            created_ms: 100,
+            steps: vec![
+                PlanStep {
+                    change: Change {
+                        target: renamed_file_new.clone(),
+                        kind: ChangeKind::Renamed {
+                            from: PathBuf::from(r"C:\work\dir-old\child.txt"),
+                        },
+                        attribution: Attribution::Unattributed,
+                        first_ms: 1,
+                        last_ms: 1,
+                        drift_before_checkpoint: false,
+                    },
+                    action: RestoreAction::WriteFile {
+                        from: PreImage::Blob(file_blob.clone()),
+                    },
+                    class: Class::Exact,
+                    now: Fingerprint::Unknown,
+                    blocked: None,
+                },
+                PlanStep {
+                    change: Change {
+                        target: renamed_dir_new.clone(),
+                        kind: ChangeKind::Renamed {
+                            from: PathBuf::from(r"C:\work\dir-old"),
+                        },
+                        attribution: Attribution::Unattributed,
+                        first_ms: 1,
+                        last_ms: 1,
+                        drift_before_checkpoint: false,
+                    },
+                    action: RestoreAction::MakeDir,
+                    class: Class::Exact,
+                    now: Fingerprint::Unknown,
+                    blocked: None,
+                },
+                PlanStep {
+                    change: Change {
+                        target: win_target.clone(),
+                        kind: ChangeKind::StateChanged,
+                        attribution: Attribution::Unattributed,
+                        first_ms: 1,
+                        last_ms: 1,
+                        drift_before_checkpoint: false,
+                    },
+                    action: RestoreAction::PlaceWindow {
+                        rect: (0, 0, 500, 400),
+                        show_cmd: 1,
+                    },
+                    class: Class::BestEffort,
+                    now: Fingerprint::Unknown,
+                    blocked: None,
+                },
+            ],
+        };
+        store.save_plan(&original_plan).unwrap();
+
+        let rec = JournalRecord {
+            at_ms: 200,
+            plan_id: original_plan.id.clone(),
+            checkpoint_id: "cp-1".into(),
+            reports: vec![
+                StepReport {
+                    target: renamed_file_new,
+                    outcome: StepOutcome::Done,
+                    redo: Some(PreImage::Blob(file_blob)),
+                },
+                StepReport {
+                    target: renamed_dir_new,
+                    outcome: StepOutcome::Done,
+                    redo: Some(PreImage::Absent),
+                },
+                StepReport {
+                    target: win_target,
+                    outcome: StepOutcome::Done,
+                    redo: Some(PreImage::Blob(win_blob)),
+                },
+            ],
+        };
+
+        let redo = CorePlanner.build_redo_plan(&rec, &[], &store).unwrap();
+        assert_eq!(redo.steps.len(), 3);
+        // Phase 2: renamed File BEFORE renamed Dir (MakeDir), then Phase 5: PlaceWindow.
+        assert!(matches!(redo.steps[0].change.target, Target::File { .. }));
+        assert!(matches!(redo.steps[1].change.target, Target::Dir { .. }));
+        assert_eq!(redo.steps[1].action, RestoreAction::MakeDir);
+        assert!(matches!(redo.steps[2].action, RestoreAction::PlaceWindow { .. }));
     }
 }

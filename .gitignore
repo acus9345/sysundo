@@ -1,2 +1,6 @@
 /target
 *.log
+*.tmp
+.sysundo/
+.DS_Store
+Thumbs.db

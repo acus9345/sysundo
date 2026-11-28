@@ -98,7 +98,7 @@ impl SnapshotRegReader for PipeSnapshotRegReader {
 
 /// Returns true when the broker's `Response::Error` indicates the requested key did not exist in
 /// the snapshot hive (as opposed to access denied, corrupt hive, or transport errors).
-pub(crate) fn is_missing_key_error(msg: &str) -> bool {
+pub fn is_missing_key_error(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
     lower.contains("not found")
         || lower.contains("win32 error 2")

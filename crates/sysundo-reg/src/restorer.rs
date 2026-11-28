@@ -142,24 +142,14 @@ impl<S: Store> RegRestorer<S> {
         attribution: Attribution,
         now_ms: u128,
     ) -> Result<Vec<Change>> {
-        if denylist::reg_denied(hive, key).is_some() {
-            return Ok(Vec::new());
-        }
-        let Some(snap) = find_snapshot_for_hive(&checkpoint.snapshots, hive) else {
-            return Err(format!("no snapshot found for registry hive {hive:?}"));
-        };
-        let snap_vals = self
-            .snapshot_reader
-            .read_snapshot_key(&snap.id, hive, key)?;
-        let live_vals = read_key_contents(hive, key, false)?.map(|(vals, _)| vals);
-        Ok(diff_snapshot_key(
+        diff_tier_b_key_with(
+            |snap_id, h, k| self.snapshot_reader.read_snapshot_key(snap_id, h, k),
+            checkpoint,
             hive,
             key,
-            snap_vals.as_deref(),
-            live_vals.as_ref(),
             attribution,
             now_ms,
-        ))
+        )
     }
 
     fn is_elevated(&self) -> bool {
@@ -430,6 +420,34 @@ impl<S: Store> Restorer for RegRestorer<S> {
                         Class::None(reason.clone()),
                         Some(reason),
                     )
+                } else if checkpoint.tier == Tier::B
+                    && let Some(snap) = find_snapshot_for_hive(&checkpoint.snapshots, *hive)
+                    && let Some(vals) = self
+                        .snapshot_reader
+                        .read_snapshot_key(&snap.id, *hive, key)?
+                    && !vals.is_empty()
+                {
+                    let clean_key = normalize_key_path(key);
+                    let mut keys = BTreeMap::new();
+                    keys.insert(clean_key.clone(), vals.into_iter().collect());
+                    let subtree = RegSubtreeExport {
+                        hive: *hive,
+                        root_key: clean_key,
+                        keys,
+                    };
+                    let encoded = serde_json::to_vec(&subtree)
+                        .map_err(|e| format!("encode Tier B RegSubtreeExport failed: {e}"))?;
+                    if encoded.len() as u64 > self.max_pre_image_bytes {
+                        let reason = format!("over {}", format_limit(self.max_pre_image_bytes));
+                        (
+                            RestoreAction::Skip,
+                            Class::None(reason.clone()),
+                            Some(reason),
+                        )
+                    } else {
+                        let hash = self.store.put(&encoded)?;
+                        (RestoreAction::RestoreRegKey { from: hash }, Class::Exact, None)
+                    }
                 } else {
                     (
                         RestoreAction::Skip,
@@ -958,6 +976,36 @@ fn format_limit(bytes: u64) -> String {
     } else {
         format!("{bytes} bytes")
     }
+}
+
+/// Diff a Tier B ETW-reported key against its snapshot hive values via `read_snapshot_key`.
+pub fn diff_tier_b_key_with<F>(
+    read_snapshot_key: F,
+    checkpoint: &Checkpoint,
+    hive: Hive,
+    key: &str,
+    attribution: Attribution,
+    now_ms: u128,
+) -> Result<Vec<Change>>
+where
+    F: FnOnce(&str, Hive, &str) -> Result<Option<Vec<(String, RegData)>>>,
+{
+    if denylist::reg_denied(hive, key).is_some() {
+        return Ok(Vec::new());
+    }
+    let Some(snap) = find_snapshot_for_hive(&checkpoint.snapshots, hive) else {
+        return Err(format!("no snapshot found for registry hive {hive:?}"));
+    };
+    let snap_vals = read_snapshot_key(&snap.id, hive, key)?;
+    let live_vals = read_key_contents(hive, key, false)?.map(|(vals, _)| vals);
+    Ok(diff_snapshot_key(
+        hive,
+        key,
+        snap_vals.as_deref(),
+        live_vals.as_ref(),
+        attribution,
+        now_ms,
+    ))
 }
 
 fn save_reg_value_redo_blob(
