@@ -120,6 +120,29 @@ impl TouchRecord {
         }
     }
 
+    /// Replace any placeholder `"pid:<pid>"` recorded before the process image was resolved
+    /// (e.g. out-of-order ETW buffers or short-lived helper processes) with `real_image`.
+    fn upgrade_pid_image(&mut self, pid: u32, real_image: &str) {
+        let placeholder = format!("pid:{pid}");
+        let mut upgraded = false;
+        let mut updated_pids = BTreeSet::new();
+        for (p, img) in &self.other_pids {
+            if *p == pid && *img == placeholder {
+                upgraded = true;
+                updated_pids.insert((*p, real_image.to_string()));
+            } else {
+                updated_pids.insert((*p, img.clone()));
+            }
+        }
+        if upgraded {
+            self.other_pids = updated_pids;
+            self.other_images.remove(&placeholder);
+            self.other_images.insert(real_image.to_string());
+        } else if self.other_images.remove(&placeholder) {
+            self.other_images.insert(real_image.to_string());
+        }
+    }
+
     pub fn attribution(&self) -> Attribution {
         match (!self.actors.is_empty(), !self.other_images.is_empty()) {
             (true, false) => Attribution::Agent { actors: self.actors.iter().cloned().collect() },
@@ -302,6 +325,58 @@ impl AttributionTracker {
         }
     }
 
+    /// Return true if the tracker already knows a real image basename (not `"pid:<N>"`) for `pid`.
+    pub fn has_process_image(&self, pid: u32) -> bool {
+        self.processes
+            .get(&pid)
+            .is_some_and(|p| !p.image.is_empty() && !p.image.starts_with("pid:"))
+    }
+
+    /// Record a resolved image path/basename for `pid` (e.g. from `QueryFullProcessImageNameW`
+    /// fallback) and retroactively upgrade any `"pid:<pid>"` placeholders in active checkpoints.
+    pub fn remember_process_image(&mut self, pid: u32, image: &str, timestamp_ms: u128) {
+        let image_name = basename(image);
+        if image_name.is_empty() || image_name.starts_with("pid:") {
+            return;
+        }
+        match self.processes.get_mut(&pid) {
+            Some(proc) => {
+                if proc.image.is_empty() || proc.image.starts_with("pid:") {
+                    proc.image = image_name.clone();
+                }
+            }
+            None => {
+                self.processes.insert(
+                    pid,
+                    ProcessRecord {
+                        pid,
+                        parent_pid: 0,
+                        image: image_name.clone(),
+                        alive: true,
+                        started_ms: timestamp_ms,
+                        exited_ms: None,
+                    },
+                );
+            }
+        }
+        self.upgrade_placeholder_images(pid, &image_name);
+        self.dirty = true;
+    }
+
+    fn upgrade_placeholder_images(&mut self, pid: u32, real_image: &str) {
+        if real_image.is_empty() || real_image.starts_with("pid:") {
+            return;
+        }
+        for cp in &mut self.checkpoints {
+            for touch in cp.file_touches.values_mut() {
+                touch.upgrade_pid_image(pid, real_image);
+            }
+            for reg in cp.reg_touches.values_mut() {
+                reg.touch.upgrade_pid_image(pid, real_image);
+            }
+        }
+    }
+
     /// Feed a single ETW event into the tracker.
     pub fn on_event(&mut self, event: EtwEvent) {
         match event {
@@ -313,7 +388,7 @@ impl AttributionTracker {
                     ProcessRecord {
                         pid,
                         parent_pid,
-                        image: image_name,
+                        image: image_name.clone(),
                         alive: true,
                         started_ms: timestamp_ms,
                         exited_ms: None,
@@ -333,15 +408,45 @@ impl AttributionTracker {
                         cp.actor_pids.entry(pid).or_default().extend(parent_actors);
                     }
                 }
+                self.upgrade_placeholder_images(pid, &image_name);
                 self.dirty = true;
             }
-            EtwEvent::ProcessStop { pid, timestamp_ms } => {
-                if let Some(proc) = self.processes.get_mut(&pid) {
-                    proc.alive = false;
-                    proc.exited_ms = Some(timestamp_ms);
-                    self.prune_dead_processes();
-                    self.dirty = true;
+            EtwEvent::ProcessStop { pid, image, timestamp_ms } => {
+                let stop_image = image
+                    .as_deref()
+                    .map(basename)
+                    .filter(|s| !s.is_empty() && !s.starts_with("pid:"));
+                match self.processes.get_mut(&pid) {
+                    Some(proc) => {
+                        proc.alive = false;
+                        proc.exited_ms = Some(timestamp_ms);
+                        if let Some(ref img) = stop_image {
+                            if proc.image.is_empty() || proc.image.starts_with("pid:") {
+                                proc.image = img.clone();
+                            }
+                        }
+                    }
+                    None => {
+                        if let Some(ref img) = stop_image {
+                            self.processes.insert(
+                                pid,
+                                ProcessRecord {
+                                    pid,
+                                    parent_pid: 0,
+                                    image: img.clone(),
+                                    alive: false,
+                                    started_ms: timestamp_ms,
+                                    exited_ms: Some(timestamp_ms),
+                                },
+                            );
+                        }
+                    }
                 }
+                if let Some(ref img) = stop_image {
+                    self.upgrade_placeholder_images(pid, img);
+                }
+                self.prune_dead_processes();
+                self.dirty = true;
             }
             EtwEvent::FileWrite { pid, path, timestamp_ms }
             | EtwEvent::FileDelete { pid, path, timestamp_ms } => {
@@ -506,6 +611,11 @@ impl AttributionTracker {
     }
 
     fn record_file_touch(&mut self, pid: u32, path: &Path, timestamp_ms: u128) {
+        // Ignore Windows Idle (0) and System / Cache Manager (4) lazy flushes so kernel paging
+        // writes never taint Agent or Other file attribution.
+        if crate::parser::is_kernel_system_pid(pid) {
+            return;
+        }
         if self.checkpoints.is_empty() || !self.is_volume_watched(path) {
             return;
         }
@@ -791,7 +901,7 @@ mod tests {
             image: "child.exe".to_string(),
             timestamp_ms: 60,
         });
-        tracker.on_event(EtwEvent::ProcessStop { pid: 501, timestamp_ms: 70 });
+        tracker.on_event(EtwEvent::ProcessStop { pid: 501, image: None, timestamp_ms: 70 });
 
         // Windows reuses PID 501 for a user-launched Notepad.
         tracker.on_event(EtwEvent::ProcessStart {
@@ -1016,5 +1126,83 @@ mod tests {
             Target::RegValue { hive: Hive::Hkcu, key, name }
                 if key == r"Software\AllowedApp" && name == "Setting"
         ));
+    }
+
+    #[test]
+    fn kernel_system_pids_do_not_taint_agent_or_other_file_attribution() {
+        let mut tracker = AttributionTracker::new(TrackerConfig::default());
+        tracker.on_event(EtwEvent::ProcessStart {
+            pid: 400,
+            parent_pid: 1,
+            image: "claude.exe".to_string(),
+            timestamp_ms: 10,
+        });
+        tracker.start_checkpoint("cp-1".to_string(), 50, vec![actor("claude", &[400])]);
+
+        // Agent creates/writes file, then Windows Cache Manager (PID 4) and Idle (PID 0) flush it.
+        tracker.on_event(EtwEvent::FileWrite {
+            pid: 400,
+            path: PathBuf::from(r"C:\work\agent.txt"),
+            timestamp_ms: 60,
+        });
+        tracker.on_event(EtwEvent::FileWrite {
+            pid: 4,
+            path: PathBuf::from(r"C:\work\agent.txt"),
+            timestamp_ms: 70,
+        });
+        tracker.on_event(EtwEvent::FileWrite {
+            pid: 0,
+            path: PathBuf::from(r"C:\work\agent.txt"),
+            timestamp_ms: 75,
+        });
+
+        assert_eq!(
+            tracker.attribute_file("cp-1", Path::new(r"C:\work\agent.txt")),
+            Attribution::Agent { actors: vec!["claude".to_string()] }
+        );
+    }
+
+    #[test]
+    fn short_lived_unregistered_process_keeps_image_basename_across_stop_and_reordering() {
+        let mut tracker = AttributionTracker::new(TrackerConfig::default());
+        tracker.start_checkpoint("cp-1".to_string(), 100, vec![]);
+
+        // Case 1: FileWrite arrives BEFORE ProcessStart/ProcessStop (out-of-order ETW buffers),
+        // then ProcessStop arrives carrying `powershell.exe` -> placeholder upgrades cleanly.
+        tracker.on_event(EtwEvent::FileWrite {
+            pid: 64664,
+            path: PathBuf::from(r"C:\work\other.txt"),
+            timestamp_ms: 110,
+        });
+        assert_eq!(
+            tracker.attribute_file("cp-1", Path::new(r"C:\work\other.txt")),
+            Attribution::Other { images: vec!["pid:64664".to_string()] }
+        );
+        tracker.on_event(EtwEvent::ProcessStop {
+            pid: 64664,
+            image: Some("powershell.exe".to_string()),
+            timestamp_ms: 115,
+        });
+        assert_eq!(
+            tracker.attribute_file("cp-1", Path::new(r"C:\work\other.txt")),
+            Attribution::Other { images: vec!["powershell.exe".to_string()] }
+        );
+
+        // Case 2: Live fallback `remember_process_image` resolves unseen PID immediately.
+        tracker.remember_process_image(64665, r"C:\Program Files\PowerShell\7\pwsh.exe", 120);
+        tracker.on_event(EtwEvent::FileWrite {
+            pid: 64665,
+            path: PathBuf::from(r"C:\work\other2.txt"),
+            timestamp_ms: 121,
+        });
+        tracker.on_event(EtwEvent::ProcessStop {
+            pid: 64665,
+            image: None,
+            timestamp_ms: 125,
+        });
+        assert_eq!(
+            tracker.attribute_file("cp-1", Path::new(r"C:\work\other2.txt")),
+            Attribution::Other { images: vec!["pwsh.exe".to_string()] }
+        );
     }
 }

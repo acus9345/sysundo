@@ -86,7 +86,7 @@ pub fn collect_status(
 pub fn collect_doctor(status: StatusReport, store_dir: &Path) -> DoctorReport {
     let store_writable = check_dir_writable(store_dir);
     let vss_service_state = query_vss_service_state();
-    let volumes = probe_fixed_volumes();
+    let volumes = probe_fixed_volumes(status.broker_reachable);
     let deskcrew_log_present = sysundo_app::deskcrew::default_deskcrew_dir()
         .map(|d| d.join("log.txt").is_file())
         .unwrap_or(false);
@@ -252,7 +252,7 @@ fn query_vss_service_state() -> String {
 }
 
 /// Enumerate fixed volumes and check NTFS + read-only USN journal availability.
-fn probe_fixed_volumes() -> Vec<VolumeDiag> {
+fn probe_fixed_volumes(broker_reachable: bool) -> Vec<VolumeDiag> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
@@ -312,13 +312,13 @@ fn probe_fixed_volumes() -> Vec<VolumeDiag> {
         };
 
         let usn_status = if !filesystem.eq_ignore_ascii_case("NTFS") {
-            "unsupported (not NTFS)".into()
+            resolve_usn_status(false, false, false, broker_reachable).into()
         } else {
             let letter = root_str.trim_end_matches('\\');
             let vol_path = volume_device_utf16(letter);
             // SAFETY: `vol_path` is NUL-terminated UTF-16; opening volume handle read-only for
             // `FSCTL_QUERY_USN_JOURNAL`, then closing immediately.
-            unsafe {
+            let (opened, active) = unsafe {
                 let h = CreateFileW(
                     vol_path.as_ptr(),
                     FILE_READ_ATTRIBUTES,
@@ -329,7 +329,7 @@ fn probe_fixed_volumes() -> Vec<VolumeDiag> {
                     std::ptr::null_mut(),
                 );
                 if h == INVALID_HANDLE_VALUE || h.is_null() {
-                    "requires broker (elevated)".into()
+                    (false, false)
                 } else {
                     let mut journal_data = [0u8; 64];
                     let mut returned: u32 = 0;
@@ -344,13 +344,10 @@ fn probe_fixed_volumes() -> Vec<VolumeDiag> {
                         std::ptr::null_mut(),
                     );
                     CloseHandle(h);
-                    if ok != 0 {
-                        "active".into()
-                    } else {
-                        "requires broker (or inactive)".into()
-                    }
+                    (true, ok != 0)
                 }
-            }
+            };
+            resolve_usn_status(true, opened, active, broker_reachable).into()
         };
 
         out.push(VolumeDiag {
@@ -360,6 +357,28 @@ fn probe_fixed_volumes() -> Vec<VolumeDiag> {
         });
     }
     out
+}
+
+fn resolve_usn_status(
+    is_ntfs: bool,
+    opened_locally: bool,
+    local_usn_active: bool,
+    broker_reachable: bool,
+) -> &'static str {
+    if !is_ntfs {
+        return "unsupported (not NTFS)";
+    }
+    if local_usn_active {
+        return "active";
+    }
+    if broker_reachable {
+        return "via broker";
+    }
+    if opened_locally {
+        "requires broker (or inactive)"
+    } else {
+        "requires broker (elevated)"
+    }
 }
 
 /// Build a NUL-terminated UTF-16 Win32 volume device path like `\\.\C:`.
@@ -381,5 +400,21 @@ mod tests {
         let text = String::from_utf16(&wide[..wide.len() - 1]).unwrap();
         assert_eq!(text, r"\\.\C:");
         assert!(!text.contains(r"\0"));
+    }
+
+    #[test]
+    fn resolve_usn_status_reports_via_broker_when_tier_b_reachable() {
+        assert_eq!(resolve_usn_status(false, false, false, true), "unsupported (not NTFS)");
+        assert_eq!(resolve_usn_status(true, true, true, true), "active");
+        assert_eq!(resolve_usn_status(true, true, false, true), "via broker");
+        assert_eq!(resolve_usn_status(true, false, false, true), "via broker");
+        assert_eq!(
+            resolve_usn_status(true, true, false, false),
+            "requires broker (or inactive)"
+        );
+        assert_eq!(
+            resolve_usn_status(true, false, false, false),
+            "requires broker (elevated)"
+        );
     }
 }

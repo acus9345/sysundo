@@ -24,6 +24,9 @@ use windows_sys::Win32::System::Diagnostics::Etw::{
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 
 pub const DEFAULT_SESSION_NAME: &str = "sysundo-broker-etw";
 
@@ -319,6 +322,30 @@ fn stop_trace_by_name(name_wide: &[u16]) -> Result<(), String> {
     }
 }
 
+/// Best-effort lookup of a live process's full image path via `QueryFullProcessImageNameW`
+/// so short-lived or out-of-order ETW events still capture an executable basename instead of
+/// falling back to `pid:<N>`.
+pub fn query_process_image(pid: u32) -> Option<String> {
+    if pid == 0 || pid == 4 {
+        return None;
+    }
+    // SAFETY: Read-only limited process query handle, closed immediately below.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return None;
+    }
+    let mut buf = vec![0u16; 1024];
+    let mut len = buf.len() as u32;
+    // SAFETY: `handle` is valid and `buf` holds `len` u16 elements.
+    let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) };
+    // SAFETY: `handle` was returned by `OpenProcess`.
+    unsafe { CloseHandle(handle) };
+    if ok == 0 || len == 0 {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&buf[..len as usize]))
+}
+
 fn guid_eq(a: &GUID, b: &GUID) -> bool {
     a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
 }
@@ -370,6 +397,24 @@ unsafe extern "system" fn event_record_callback(record: *mut EVENT_RECORD) {
     if let Some(ev) =
         ctx.decoder.decode(provider, event_id, version, header_pid, timestamp_ms, ptr_size, payload)
     {
+        // If a mutation arrives for a PID whose image name is not yet known (e.g. out-of-order
+        // ETW buffers), resolve it live via `QueryFullProcessImageNameW` outside the mutex.
+        if let Some((pid, ts)) = ev.mutation_pid_and_ts() {
+            if !crate::parser::is_kernel_system_pid(pid) {
+                let needs_image = ctx
+                    .tracker
+                    .lock()
+                    .map(|g| !g.has_process_image(pid))
+                    .unwrap_or(false);
+                if needs_image {
+                    if let Some(img) = query_process_image(pid) {
+                        if let Ok(mut tracker) = ctx.tracker.lock() {
+                            tracker.remember_process_image(pid, &img, ts);
+                        }
+                    }
+                }
+            }
+        }
         if let Ok(mut tracker) = ctx.tracker.lock() {
             tracker.on_event(ev);
         }
@@ -385,5 +430,13 @@ mod tests {
         let procs = snapshot_running_processes().expect("toolhelp snapshot");
         let me = std::process::id();
         assert!(procs.iter().any(|p| p.pid == me), "current pid {me} not found");
+    }
+
+    #[test]
+    fn query_process_image_resolves_current_process_and_ignores_system_pids() {
+        assert_eq!(query_process_image(0), None);
+        assert_eq!(query_process_image(4), None);
+        let me = query_process_image(std::process::id()).expect("resolve current process image");
+        assert!(me.to_ascii_lowercase().ends_with(".exe"), "got: {me}");
     }
 }

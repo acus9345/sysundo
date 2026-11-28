@@ -6,6 +6,9 @@
 //!   `C:\ProgramData\sysundo\bin\sysundo.exe` (DACL `D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GXGR;;;AU)`)
 //!   and registers THAT path as the `LocalSystem` service binary — never a user-writable
 //!   `current_exe()` path.
+//! - Re-running `install` when `SysundoBroker` already exists cleanly stops the running service,
+//!   replaces `C:\ProgramData\sysundo\bin\sysundo.exe` (retrying briefly while the stopped service
+//!   releases its image mapping), updates the service configuration, and starts it back up.
 //! - Unelevated `install` / `uninstall` relaunch via `ShellExecuteExW` (`runas` +
 //!   `SEE_MASK_NOCLOSEPROCESS`), wait for the elevated child process to exit, and propagate any
 //!   non-zero exit code or UAC cancellation.
@@ -13,7 +16,9 @@
 
 use crate::backend::{SnapshotBackend, StubSnapshotBackend};
 use crate::handler::{BrokerState, DEFAULT_CHECKPOINTS_FILE};
-use crate::hive::DEFAULT_HIVE_STAGING_DIR;
+use crate::hive::{
+    cleanup_orphaned_hive_mounts, cleanup_stale_staged_hives, DEFAULT_HIVE_STAGING_DIR,
+};
 use crate::pipe::{PipeServer, PipeServerConfig};
 use crate::security::{
     apply_protected_dacl_to_handle, create_secure_dir, is_elevated, verify_handle_owner_is_admin,
@@ -29,8 +34,8 @@ use std::time::{Duration, Instant};
 use sysundo_etw::session::DEFAULT_SESSION_NAME;
 use sysundo_etw::{EtwController, TrackerConfig, VolumeMap, DEFAULT_PERSIST_INTERVAL};
 use windows_service::service::{
-    ServiceAccess, ServiceControl, ServiceControlAccept, ServiceErrorControl, ServiceExitCode,
-    ServiceInfo, ServiceStartType, ServiceState, ServiceStatus, ServiceType,
+    Service, ServiceAccess, ServiceControl, ServiceControlAccept, ServiceErrorControl,
+    ServiceExitCode, ServiceInfo, ServiceStartType, ServiceState, ServiceStatus, ServiceType,
 };
 use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
@@ -67,7 +72,7 @@ fn create_backend() -> Arc<dyn SnapshotBackend> {
     }
 }
 
-/// Install the `SysundoBroker` LocalSystem Windows service.
+/// Install (or upgrade in-place) the `SysundoBroker` LocalSystem Windows service.
 ///
 /// If the current process is not elevated, relaunches `<current_exe> broker install` with the
 /// `runas` verb via `ShellExecuteExW`, waits for the elevated child to finish, and checks its
@@ -84,16 +89,32 @@ fn install_elevated() -> Result<(), String> {
     create_secure_dir(Path::new(DEFAULT_HIVE_STAGING_DIR), true)?;
     create_secure_dir(Path::new(DEFAULT_BIN_DIR), true)?;
 
-    let current_exe =
-        std::env::current_exe().map_err(|e| format!("resolve current executable path: {e}"))?;
-    let installed_exe =
-        install_binary_to(&current_exe, Path::new(DEFAULT_BIN_DIR), "sysundo.exe", true)?;
-
     let manager = ServiceManager::local_computer(
         None::<&str>,
         ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
     )
     .map_err(|e| format!("open Service Control Manager: {e}"))?;
+
+    // If `SysundoBroker` is already installed, stop it cleanly BEFORE replacing the binary so
+    // Windows releases the active image mapping on `C:\ProgramData\sysundo\bin\sysundo.exe`
+    // (avoids `ERROR_SHARING_VIOLATION` / `ERROR_ACCESS_DENIED` on in-place upgrades).
+    let existing_service = manager
+        .open_service(
+            SERVICE_NAME,
+            ServiceAccess::QUERY_STATUS
+                | ServiceAccess::STOP
+                | ServiceAccess::START
+                | ServiceAccess::CHANGE_CONFIG,
+        )
+        .ok();
+    if let Some(ref svc) = existing_service {
+        stop_service_and_wait(svc, Duration::from_secs(15))?;
+    }
+
+    let current_exe =
+        std::env::current_exe().map_err(|e| format!("resolve current executable path: {e}"))?;
+    let installed_exe =
+        install_binary_to(&current_exe, Path::new(DEFAULT_BIN_DIR), "sysundo.exe", true)?;
 
     let info = ServiceInfo {
         name: OsString::from(SERVICE_NAME),
@@ -108,15 +129,48 @@ fn install_elevated() -> Result<(), String> {
         account_password: None,
     };
 
-    let service = manager
-        .create_service(&info, ServiceAccess::CHANGE_CONFIG | ServiceAccess::START)
-        .map_err(|e| format!("create service {SERVICE_NAME}: {e}"))?;
+    let service = match existing_service {
+        Some(svc) => {
+            svc.change_config(&info)
+                .map_err(|e| format!("update service {SERVICE_NAME} configuration: {e}"))?;
+            svc
+        }
+        None => manager
+            .create_service(&info, ServiceAccess::CHANGE_CONFIG | ServiceAccess::START)
+            .map_err(|e| format!("create service {SERVICE_NAME}: {e}"))?,
+    };
 
     let _ = service.set_description(SERVICE_DESCRIPTION);
     service
         .start(&[] as &[&std::ffi::OsStr])
         .map_err(|e| format!("start service {SERVICE_NAME}: {e}"))?;
     Ok(())
+}
+
+/// Stop `service` if it is not already stopped and wait up to `timeout` for `ServiceState::Stopped`.
+fn stop_service_and_wait(service: &Service, timeout: Duration) -> Result<(), String> {
+    let status = service
+        .query_status()
+        .map_err(|e| format!("query status of service {SERVICE_NAME}: {e}"))?;
+    if status.current_state == ServiceState::Stopped {
+        return Ok(());
+    }
+    if status.current_state != ServiceState::StopPending {
+        service
+            .stop()
+            .map_err(|e| format!("stop service {SERVICE_NAME}: {e}"))?;
+    }
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        match service.query_status() {
+            Ok(st) if st.current_state == ServiceState::Stopped => return Ok(()),
+            _ => std::thread::sleep(Duration::from_millis(200)),
+        }
+    }
+    Err(format!(
+        "timed out after {}s waiting for service {SERVICE_NAME} to stop",
+        timeout.as_secs()
+    ))
 }
 
 /// Safely stage `src_exe` into `dst_dir\dst_name` (non-reparse `CREATE_NEW` temp file + atomic
@@ -130,7 +184,9 @@ pub(crate) fn install_binary_to(
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::FromRawHandle;
     use std::ptr::{null, null_mut};
-    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, INVALID_HANDLE_VALUE,
+    };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, GetFileAttributesW, MoveFileExW, CREATE_NEW, FILE_ATTRIBUTE_DIRECTORY,
         FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
@@ -217,16 +273,32 @@ pub(crate) fn install_binary_to(
             }
         }
 
-        // SAFETY: Both pointers are NUL-terminated UTF-16 paths.
-        let ok = unsafe {
-            MoveFileExW(
-                tmp_w.as_ptr(),
-                dst_w.as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-        };
-        if ok == 0 {
+        // Retry briefly on sharing/access errors in case a just-stopped service process is still
+        // releasing its executable image section in the kernel.
+        let mut last_err = None;
+        for attempt in 0..15u32 {
+            // SAFETY: Both pointers are NUL-terminated UTF-16 paths.
+            let ok = unsafe {
+                MoveFileExW(
+                    tmp_w.as_ptr(),
+                    dst_w.as_ptr(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                )
+            };
+            if ok != 0 {
+                last_err = None;
+                break;
+            }
             let err = io::Error::last_os_error();
+            let code = err.raw_os_error().unwrap_or(0) as u32;
+            last_err = Some(err);
+            if (code == ERROR_SHARING_VIOLATION || code == ERROR_ACCESS_DENIED) && attempt < 14 {
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+            break;
+        }
+        if let Some(err) = last_err {
             let _ = fs::remove_file(&tmp_path);
             return Err(format!(
                 "install broker binary {} -> {}: {err}",
@@ -290,18 +362,7 @@ fn uninstall_elevated() -> Result<(), String> {
         )
         .map_err(|e| format!("open service {SERVICE_NAME}: {e}"))?;
 
-    if let Ok(status) = service.query_status() {
-        if status.current_state != ServiceState::Stopped {
-            let _ = service.stop();
-            let deadline = Instant::now() + Duration::from_secs(15);
-            while Instant::now() < deadline {
-                match service.query_status() {
-                    Ok(st) if st.current_state == ServiceState::Stopped => break,
-                    _ => std::thread::sleep(Duration::from_millis(250)),
-                }
-            }
-        }
-    }
+    let _ = stop_service_and_wait(&service, Duration::from_secs(15));
 
     service
         .delete()
@@ -440,6 +501,11 @@ fn run_service_loop() -> Result<(), String> {
         set_state(ServiceState::Stopped, 1);
         return Err(e);
     }
+
+    // Best-effort startup cleanup of any `HKLM\sysundo_snap_*` mount keys or staged hive files
+    // orphaned by an earlier crash or power loss.
+    let _ = cleanup_orphaned_hive_mounts();
+    let _ = cleanup_stale_staged_hives(Path::new(DEFAULT_HIVE_STAGING_DIR));
 
     let mut etw_ctrl = EtwController::with_persistence(
         tracker_config,

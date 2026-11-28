@@ -20,6 +20,8 @@ pub enum EtwEvent {
     },
     ProcessStop {
         pid: u32,
+        /// Optional `ImageName` (`AnsiString`) carried by `Kernel-Process` Event 2.
+        image: Option<String>,
         timestamp_ms: u128,
     },
     FileWrite {
@@ -68,4 +70,21 @@ pub enum EtwEvent {
         user_sid: Option<String>,
         timestamp_ms: u128,
     },
+}
+
+impl EtwEvent {
+    /// Return `(pid, timestamp_ms)` for file and registry mutation events (where live
+    /// `QueryFullProcessImageNameW` fallback can resolve an unseen PID's image basename).
+    pub fn mutation_pid_and_ts(&self) -> Option<(u32, u128)> {
+        match *self {
+            EtwEvent::FileWrite { pid, timestamp_ms, .. }
+            | EtwEvent::FileDelete { pid, timestamp_ms, .. }
+            | EtwEvent::FileRename { pid, timestamp_ms, .. }
+            | EtwEvent::RegKeyCreate { pid, timestamp_ms, .. }
+            | EtwEvent::RegKeyDelete { pid, timestamp_ms, .. }
+            | EtwEvent::RegValueSet { pid, timestamp_ms, .. }
+            | EtwEvent::RegValueDelete { pid, timestamp_ms, .. } => Some((pid, timestamp_ms)),
+            EtwEvent::ProcessStart { .. } | EtwEvent::ProcessStop { .. } => None,
+        }
+    }
 }

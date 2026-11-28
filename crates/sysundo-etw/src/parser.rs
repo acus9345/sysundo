@@ -14,6 +14,17 @@ const MAX_FILE_OBJECTS: usize = 200_000;
 /// Maximum cached `KeyObject -> NT key path` mappings.
 const MAX_KEY_OBJECTS: usize = 100_000;
 
+/// Windows `IRP_PAGING_IO` flag in `Microsoft-Windows-Kernel-File` Event 16 (`Write`) `IOFlags`.
+/// Asynchronous Cache Manager / Modified Page Writer flushes carry this bit and must NOT pollute
+/// file attribution.
+pub const IRP_PAGING_IO: u32 = 0x02;
+
+/// Return true for Windows kernel Idle (0) and System (4) PIDs whose lazy cache flushes must
+/// never taint user/agent file attribution.
+pub fn is_kernel_system_pid(pid: u32) -> bool {
+    pid == 0 || pid == 4
+}
+
 /// Windows FILETIME epoch offset (1601-01-01 to 1970-01-01) in 100-ns ticks.
 const FILETIME_UNIX_EPOCH_TICKS: u128 = 116_444_736_000_000_000;
 
@@ -63,7 +74,7 @@ impl EtwDecoder {
     ) -> Option<EtwEvent> {
         match provider {
             KernelProvider::Process => {
-                self.decode_process(event_id, version, header_pid, timestamp_ms, payload)
+                self.decode_process(event_id, version, header_pid, timestamp_ms, ptr_size, payload)
             }
             KernelProvider::File => {
                 self.decode_file(event_id, version, header_pid, timestamp_ms, ptr_size, payload)
@@ -80,6 +91,7 @@ impl EtwDecoder {
         version: u8,
         header_pid: u32,
         timestamp_ms: u128,
+        ptr_size: usize,
         payload: &[u8],
     ) -> Option<EtwEvent> {
         let mut cur = Cursor::new(payload);
@@ -102,7 +114,7 @@ impl EtwDecoder {
                     let _flags = cur.read_u32()?;
                     let _elev_type = cur.read_u32()?;
                     let _is_elevated = cur.read_u32()?;
-                    cur.skip_sid()?;
+                    cur.skip_sid(ptr_size)?;
                     (pid, parent_pid)
                 } else {
                     let pid = cur.read_u32()?;
@@ -120,10 +132,17 @@ impl EtwDecoder {
                     .unwrap_or_else(|| format!("pid:{pid}"));
                 Some(EtwEvent::ProcessStart { pid, parent_pid, image, timestamp_ms })
             }
-            // Event 2: ProcessStop (v0/v1/v2 all start with ProcessID(u32))
+            // Event 2: ProcessStop
+            // - v0: ProcessID(u32), CreateTime(u64), ExitTime(u64), ExitCode(u32),
+            //       TokenElevationType(u32), HandleCount(u32), CommitCharge(u64), CommitPeak(u64),
+            //       ImageName(AnsiString)
+            // - v1: + CPUCycleCount(u64), ReadOp(u32), WriteOp(u32), ReadKB(u32), WriteKB(u32),
+            //         HardFault(u32) before ImageName(AnsiString)
+            // - v2: ProcessID(u32), ProcessSequenceNumber(u64), then same as v1
             2 => {
                 let pid = cur.read_u32().unwrap_or(header_pid);
-                Some(EtwEvent::ProcessStop { pid, timestamp_ms })
+                let image = parse_process_stop_image(&mut cur, version);
+                Some(EtwEvent::ProcessStop { pid, image, timestamp_ms })
             }
             _ => None,
         }
@@ -174,7 +193,7 @@ impl EtwDecoder {
                 let raw_name = cur.read_utf16_nul()?;
                 let path = self.volumes.translate_nt_path(&raw_name)?;
                 self.insert_file_object(file_object, path.clone());
-                if event_id == 30 {
+                if event_id == 30 && !is_kernel_system_pid(header_pid) {
                     Some(EtwEvent::FileWrite { pid: header_pid, path, timestamp_ms })
                 } else {
                     None
@@ -195,9 +214,12 @@ impl EtwDecoder {
                 None
             }
             // 16 = Write
-            // - v0: ByteOffset(u64), Irp(ptr), ThreadId(ptr), FileObject(ptr), FileKey(ptr), ...
-            // - v1: ByteOffset(u64), Irp(ptr), FileObject(ptr), FileKey(ptr), IssuingThreadId(u32), ...
+            // - v0: ByteOffset(u64), Irp(ptr), ThreadId(ptr), FileObject(ptr), FileKey(ptr), IOSize(u32), IOFlags(u32)
+            // - v1: ByteOffset(u64), Irp(ptr), FileObject(ptr), FileKey(ptr), IssuingThreadId(u32), IOSize(u32), IOFlags(u32), ExtraFlags(u32)
             16 => {
+                if is_kernel_system_pid(header_pid) {
+                    return None;
+                }
                 let _offset = cur.read_u64()?;
                 let _irp = cur.read_ptr(ptr_size)?;
                 if version == 0 {
@@ -205,6 +227,15 @@ impl EtwDecoder {
                 }
                 let file_object = cur.read_ptr(ptr_size)?;
                 let file_key = cur.read_ptr(ptr_size).unwrap_or(0);
+                if version >= 1 {
+                    let _issuing_thread_id = cur.read_u32();
+                }
+                let _io_size = cur.read_u32();
+                let io_flags = cur.read_u32().unwrap_or(0);
+                if (io_flags & IRP_PAGING_IO) != 0 {
+                    // Cache Manager / Modified Page Writer paging flush — never user attribution.
+                    return None;
+                }
                 let path = self
                     .file_objects
                     .get(&file_object)
@@ -216,6 +247,9 @@ impl EtwDecoder {
             // - v0: Irp(ptr), ThreadId(ptr), FileObject(ptr), FileKey(ptr), ExtraInformation(ptr), InfoClass(u32), FilePath(UTF16Z)
             // - v1: Irp(ptr), FileObject(ptr), FileKey(ptr), ExtraInformation(ptr), IssuingThreadId(u32), InfoClass(u32), FilePath(UTF16Z)
             26 => {
+                if is_kernel_system_pid(header_pid) {
+                    return None;
+                }
                 let (file_object, file_key) = read_file_path_event_header(&mut cur, version, ptr_size)?;
                 let path = cur
                     .read_utf16_nul()
@@ -236,6 +270,9 @@ impl EtwDecoder {
                     .cloned()
                     .unwrap_or_else(|| to.clone());
                 self.insert_file_object(file_object, to.clone());
+                if is_kernel_system_pid(header_pid) {
+                    return None;
+                }
                 Some(EtwEvent::FileRename { pid: header_pid, from, to, timestamp_ms })
             }
             // Note: Event 32 is QuerySecurity (read-only), intentionally ignored.
@@ -403,6 +440,28 @@ impl EtwDecoder {
     }
 }
 
+fn parse_process_stop_image(cur: &mut Cursor<'_>, version: u8) -> Option<String> {
+    if version >= 2 {
+        let _proc_seq = cur.read_u64()?;
+    }
+    let _create_time = cur.read_u64()?;
+    let _exit_time = cur.read_u64()?;
+    let _exit_code = cur.read_u32()?;
+    let _elev_type = cur.read_u32()?;
+    let _handle_count = cur.read_u32()?;
+    let _commit_charge = cur.read_u64()?;
+    let _commit_peak = cur.read_u64()?;
+    if version >= 1 {
+        let _cpu_cycles = cur.read_u64()?;
+        let _read_ops = cur.read_u32()?;
+        let _write_ops = cur.read_u32()?;
+        let _read_kb = cur.read_u32()?;
+        let _write_kb = cur.read_u32()?;
+        let _hard_faults = cur.read_u32()?;
+    }
+    cur.read_ansi_nul().filter(|s| !s.is_empty())
+}
+
 fn read_file_path_event_header(
     cur: &mut Cursor<'_>,
     version: u8,
@@ -462,14 +521,32 @@ impl<'a> Cursor<'a> {
         }
     }
 
-    /// Skip a Windows binary `SID` structure (`Revision: u8, SubAuthorityCount: u8,
-    /// IdentifierAuthority: [u8; 6], SubAuthority: [u32; SubAuthorityCount]`).
-    fn skip_sid(&mut self) -> Option<()> {
-        let header = self.take(8)?;
-        let sub_count = header[1] as usize;
-        let sub_bytes = sub_count.checked_mul(4)?;
-        self.take(sub_bytes)?;
-        Some(())
+    /// Skip a Windows binary `SID` structure (`Revision=1, SubAuthorityCount<=15,
+    /// IdentifierAuthority: [u8; 6], SubAuthority: [u32; SubAuthorityCount]`), also handling
+    /// ETW `WBEM_SID` / `TOKEN_USER`-prefixed SIDs (`2 * ptr_size` header before raw `SID`).
+    fn skip_sid(&mut self, ptr_size: usize) -> Option<()> {
+        let rem = self.bytes.get(self.pos..)?;
+        if rem.len() >= 8 && rem[0] == 1 && rem[1] <= 15 {
+            let sub_bytes = (rem[1] as usize).checked_mul(4)?;
+            self.take(8usize.checked_add(sub_bytes)?)?;
+            return Some(());
+        }
+        // Check for WBEM_SID / TOKEN_USER prefix (`Sid` pointer + `Attributes`, padded to 2*ptr).
+        let wbem_hdr = ptr_size.checked_mul(2)?;
+        if rem.len() >= wbem_hdr + 8
+            && rem[wbem_hdr] == 1
+            && rem[wbem_hdr + 1] <= 15
+        {
+            let sub_bytes = (rem[wbem_hdr + 1] as usize).checked_mul(4)?;
+            self.take(wbem_hdr.checked_add(8)?.checked_add(sub_bytes)?)?;
+            return Some(());
+        }
+        // Null WBEM_SID (4-byte zero sentinel).
+        if rem.len() >= 4 && rem[..4] == [0, 0, 0, 0] {
+            self.take(4)?;
+            return Some(());
+        }
+        None
     }
 
     fn read_utf16_nul(&mut self) -> Option<String> {
@@ -489,6 +566,17 @@ impl<'a> Cursor<'a> {
         } else {
             Some(String::from_utf16_lossy(&units))
         }
+    }
+
+    fn read_ansi_nul(&mut self) -> Option<String> {
+        let start = self.pos;
+        let rem = self.bytes.get(start..)?;
+        let len = rem.iter().position(|&b| b == 0).unwrap_or(rem.len());
+        self.pos = (start + len + usize::from(len < rem.len())).min(self.bytes.len());
+        if len == 0 {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&rem[..len]).into_owned())
     }
 }
 
@@ -539,6 +627,38 @@ mod tests {
     }
 
     #[test]
+    fn decodes_process_stop_v0_v1_and_v2_image_names() {
+        let mut dec = EtwDecoder::new(VolumeMap::default());
+
+        // v2 (Windows 11)
+        let mut v2 = Vec::new();
+        v2.extend_from_slice(&64664u32.to_le_bytes()); // ProcessID
+        v2.extend_from_slice(&123u64.to_le_bytes()); // ProcessSequenceNumber
+        v2.extend_from_slice(&0u64.to_le_bytes()); // CreateTime
+        v2.extend_from_slice(&0u64.to_le_bytes()); // ExitTime
+        v2.extend_from_slice(&0u32.to_le_bytes()); // ExitCode
+        v2.extend_from_slice(&0u32.to_le_bytes()); // TokenElevationType
+        v2.extend_from_slice(&0u32.to_le_bytes()); // HandleCount
+        v2.extend_from_slice(&0u64.to_le_bytes()); // CommitCharge
+        v2.extend_from_slice(&0u64.to_le_bytes()); // CommitPeak
+        v2.extend_from_slice(&0u64.to_le_bytes()); // CPUCycleCount
+        v2.extend_from_slice(&[0u8; 20]); // 5 x u32 IO/fault counters
+        v2.extend_from_slice(b"powershell.exe\0");
+
+        let ev = dec
+            .decode(KernelProvider::Process, 2, 2, 64664, 999, 8, &v2)
+            .expect("ProcessStop v2 decoded");
+        assert_eq!(
+            ev,
+            EtwEvent::ProcessStop {
+                pid: 64664,
+                image: Some("powershell.exe".to_string()),
+                timestamp_ms: 999,
+            }
+        );
+    }
+
+    #[test]
     fn decodes_process_start_v0_and_v1() {
         let mut dec = EtwDecoder::new(VolumeMap::default());
 
@@ -574,6 +694,57 @@ mod tests {
                 timestamp_ms: 20,
             })
         );
+    }
+
+    #[test]
+    fn filters_kernel_system_pids_and_paging_io_writes() {
+        let volumes = VolumeMap::from_pairs([(r"\Device\HarddiskVolume3", "C:")]);
+        let mut dec = EtwDecoder::new(volumes);
+
+        // Cache FileObject 0xCAFE -> C:\work\file.txt
+        let mut create = Vec::new();
+        create.extend_from_slice(&0x1000u64.to_le_bytes()); // Irp
+        create.extend_from_slice(&0xCAFEu64.to_le_bytes()); // FileObject
+        create.extend_from_slice(&7u32.to_le_bytes()); // IssuingThreadId
+        create.extend_from_slice(&0u32.to_le_bytes()); // CreateOptions
+        create.extend_from_slice(&0u32.to_le_bytes()); // CreateAttributes
+        create.extend_from_slice(&0u32.to_le_bytes()); // ShareAccess
+        push_utf16z(&mut create, r"\Device\HarddiskVolume3\work\file.txt");
+        assert!(dec.decode(KernelProvider::File, 12, 1, 42, 100, 8, &create).is_none());
+
+        let build_write_v1 = |io_flags: u32| {
+            let mut w = Vec::new();
+            w.extend_from_slice(&0u64.to_le_bytes()); // ByteOffset
+            w.extend_from_slice(&0x1001u64.to_le_bytes()); // Irp
+            w.extend_from_slice(&0xCAFEu64.to_le_bytes()); // FileObject
+            w.extend_from_slice(&0u64.to_le_bytes()); // FileKey
+            w.extend_from_slice(&7u32.to_le_bytes()); // IssuingThreadId
+            w.extend_from_slice(&4096u32.to_le_bytes()); // IOSize
+            w.extend_from_slice(&io_flags.to_le_bytes()); // IOFlags
+            w.extend_from_slice(&0u32.to_le_bytes()); // ExtraFlags
+            w
+        };
+
+        // Normal user write (IOFlags = 0) -> emitted.
+        assert!(dec
+            .decode(KernelProvider::File, 16, 1, 42, 105, 8, &build_write_v1(0))
+            .is_some());
+
+        // Cache Manager paging I/O write (IRP_PAGING_IO = 0x02) -> dropped even for non-4 PID!
+        assert!(dec
+            .decode(KernelProvider::File, 16, 1, 42, 106, 8, &build_write_v1(IRP_PAGING_IO))
+            .is_none());
+        assert!(dec
+            .decode(KernelProvider::File, 16, 1, 42, 107, 8, &build_write_v1(0x43))
+            .is_none());
+
+        // System (PID 4) and Idle (PID 0) writes -> dropped even if IOFlags == 0!
+        assert!(dec
+            .decode(KernelProvider::File, 16, 1, 4, 108, 8, &build_write_v1(0))
+            .is_none());
+        assert!(dec
+            .decode(KernelProvider::File, 16, 1, 0, 109, 8, &build_write_v1(0))
+            .is_none());
     }
 
     #[test]
