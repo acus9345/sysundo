@@ -42,6 +42,11 @@ pub struct ProcessRecord {
     pub alive: bool,
     pub started_ms: u128,
     pub exited_ms: Option<u128>,
+    /// True when created as an image-only stub by [`AttributionTracker::remember_process_image`]
+    /// before a real `ProcessStart` event was observed. A delayed real `ProcessStart` for a
+    /// synthetic stub is NOT treated as PID reuse.
+    #[serde(default)]
+    pub synthetic: bool,
 }
 
 /// Maximum raw `(pid, image)` entries kept per target to support retroactive `RegisterActor`.
@@ -124,6 +129,9 @@ impl TouchRecord {
     /// (e.g. out-of-order ETW buffers or short-lived helper processes) with `real_image`.
     fn upgrade_pid_image(&mut self, pid: u32, real_image: &str) {
         let placeholder = format!("pid:{pid}");
+        if !self.other_images.contains(&placeholder) {
+            return;
+        }
         let mut upgraded = false;
         let mut updated_pids = BTreeSet::new();
         for (p, img) in &self.other_pids {
@@ -136,11 +144,9 @@ impl TouchRecord {
         }
         if upgraded {
             self.other_pids = updated_pids;
-            self.other_images.remove(&placeholder);
-            self.other_images.insert(real_image.to_string());
-        } else if self.other_images.remove(&placeholder) {
-            self.other_images.insert(real_image.to_string());
         }
+        self.other_images.remove(&placeholder);
+        self.other_images.insert(real_image.to_string());
     }
 
     pub fn attribution(&self) -> Attribution {
@@ -226,12 +232,21 @@ pub struct AttributionTracker {
     config: TrackerConfig,
     processes: HashMap<u32, ProcessRecord>,
     checkpoints: Vec<CheckpointWindow>,
+    /// PIDs for which at least one active touch currently holds a `"pid:<N>"` placeholder image,
+    /// allowing [`Self::upgrade_placeholder_images`] to short-circuit in O(1) on the common path.
+    placeholder_pids: HashSet<u32>,
     dirty: bool,
 }
 
 impl AttributionTracker {
     pub fn new(config: TrackerConfig) -> Self {
-        Self { config, processes: HashMap::new(), checkpoints: Vec::new(), dirty: false }
+        Self {
+            config,
+            processes: HashMap::new(),
+            checkpoints: Vec::new(),
+            placeholder_pids: HashSet::new(),
+            dirty: false,
+        }
     }
 
     pub fn from_snapshot(config: TrackerConfig, snapshot: TrackerSnapshot) -> Self {
@@ -240,7 +255,22 @@ impl AttributionTracker {
             let drain = checkpoints.len() - config.max_checkpoints;
             checkpoints.drain(..drain);
         }
-        Self { config, processes: snapshot.processes, checkpoints, dirty: false }
+        let mut placeholder_pids = HashSet::new();
+        for cp in &checkpoints {
+            for touch in cp.file_touches.values() {
+                collect_placeholder_pids(touch, &mut placeholder_pids);
+            }
+            for reg in cp.reg_touches.values() {
+                collect_placeholder_pids(&reg.touch, &mut placeholder_pids);
+            }
+        }
+        Self {
+            config,
+            processes: snapshot.processes,
+            checkpoints,
+            placeholder_pids,
+            dirty: false,
+        }
     }
 
     pub fn snapshot(&self) -> TrackerSnapshot {
@@ -355,6 +385,7 @@ impl AttributionTracker {
                         alive: true,
                         started_ms: timestamp_ms,
                         exited_ms: None,
+                        synthetic: true,
                     },
                 );
             }
@@ -365,6 +396,9 @@ impl AttributionTracker {
 
     fn upgrade_placeholder_images(&mut self, pid: u32, real_image: &str) {
         if real_image.is_empty() || real_image.starts_with("pid:") {
+            return;
+        }
+        if !self.placeholder_pids.remove(&pid) {
             return;
         }
         for cp in &mut self.checkpoints {
@@ -381,7 +415,7 @@ impl AttributionTracker {
     pub fn on_event(&mut self, event: EtwEvent) {
         match event {
             EtwEvent::ProcessStart { pid, parent_pid, image, timestamp_ms } => {
-                let was_seen = self.processes.contains_key(&pid);
+                let was_real_process = self.processes.get(&pid).is_some_and(|p| !p.synthetic);
                 let image_name = basename(&image);
                 self.processes.insert(
                     pid,
@@ -392,14 +426,16 @@ impl AttributionTracker {
                         alive: true,
                         started_ms: timestamp_ms,
                         exited_ms: None,
+                        synthetic: false,
                     },
                 );
-                // Update per-checkpoint actor trees. If `pid` was already seen before (e.g. an
-                // exited process whose PID Windows is reusing), always clear any stale actor tag
-                // before checking `parent_pid`. If `pid` was never seen yet and is an explicit
-                // actor root for the checkpoint (delayed ETW ProcessStart delivery), preserve it.
+                // Update per-checkpoint actor trees. If `pid` already had a real process record
+                // (e.g. an exited process whose PID Windows is reusing), always clear any stale
+                // actor tag before checking `parent_pid`. If `pid` had no real record yet (never
+                // seen, or only a synthetic image stub from `remember_process_image`) and is an
+                // explicit actor root for the checkpoint, preserve its actor membership.
                 for cp in &mut self.checkpoints {
-                    let is_unseen_root = !was_seen
+                    let is_unseen_root = !was_real_process
                         && cp.actors.iter().any(|a| a.pids.contains(&pid));
                     if !is_unseen_root {
                         cp.actor_pids.remove(&pid);
@@ -420,6 +456,7 @@ impl AttributionTracker {
                     Some(proc) => {
                         proc.alive = false;
                         proc.exited_ms = Some(timestamp_ms);
+                        proc.synthetic = false;
                         if let Some(ref img) = stop_image {
                             if proc.image.is_empty() || proc.image.starts_with("pid:") {
                                 proc.image = img.clone();
@@ -437,6 +474,7 @@ impl AttributionTracker {
                                     alive: false,
                                     started_ms: timestamp_ms,
                                     exited_ms: Some(timestamp_ms),
+                                    synthetic: false,
                                 },
                             );
                         }
@@ -624,8 +662,10 @@ impl AttributionTracker {
             return;
         }
         let image = self.process_image(pid);
+        let is_placeholder = image.starts_with("pid:");
         let limit = self.config.max_file_targets_per_checkpoint;
         let mut mutated = false;
+        let mut recorded_placeholder = false;
 
         for cp in &mut self.checkpoints {
             if timestamp_ms < cp.started_ms {
@@ -636,6 +676,9 @@ impl AttributionTracker {
 
             if let Some(existing) = cp.file_touches.get_mut(&key) {
                 existing.record_touch(pid, actor_names, &image, timestamp_ms);
+                if is_placeholder && !is_actor {
+                    recorded_placeholder = true;
+                }
                 mutated = true;
                 continue;
             }
@@ -664,9 +707,15 @@ impl AttributionTracker {
             let mut touch = TouchRecord::new(timestamp_ms);
             touch.record_touch(pid, actor_names, &image, timestamp_ms);
             cp.file_touches.insert(key.clone(), touch);
+            if is_placeholder && !is_actor {
+                recorded_placeholder = true;
+            }
             mutated = true;
         }
 
+        if recorded_placeholder {
+            self.placeholder_pids.insert(pid);
+        }
         if mutated {
             self.dirty = true;
         }
@@ -687,6 +736,7 @@ impl AttributionTracker {
             return;
         }
         let image = self.process_image(pid);
+        let is_placeholder = image.starts_with("pid:");
         let limit = self.config.max_reg_targets_per_checkpoint;
         let touch_key = RegTouchKey {
             hive,
@@ -695,6 +745,7 @@ impl AttributionTracker {
             user_sid: user_sid.as_deref().map(|s| s.to_uppercase()),
         };
         let mut mutated = false;
+        let mut recorded_placeholder = false;
 
         for cp in &mut self.checkpoints {
             if timestamp_ms < cp.started_ms {
@@ -706,7 +757,12 @@ impl AttributionTracker {
             if let Some(existing) = cp.reg_touches.get_mut(&touch_key) {
                 existing.touch.record_touch(pid, actor_names, &image, timestamp_ms);
                 match coalesce_reg_kind(&existing.kind, &kind) {
-                    Some(merged) => existing.kind = merged,
+                    Some(merged) => {
+                        existing.kind = merged;
+                        if is_placeholder && !is_actor {
+                            recorded_placeholder = true;
+                        }
+                    }
                     None => {
                         // Transient key/value created and later deleted within the same window.
                         cp.reg_touches.remove(&touch_key);
@@ -748,9 +804,15 @@ impl AttributionTracker {
                     touch,
                 },
             );
+            if is_placeholder && !is_actor {
+                recorded_placeholder = true;
+            }
             mutated = true;
         }
 
+        if recorded_placeholder {
+            self.placeholder_pids.insert(pid);
+        }
         if mutated {
             self.dirty = true;
         }
@@ -771,6 +833,16 @@ impl AttributionTracker {
         dead.sort_unstable();
         for (_, pid) in dead.into_iter().take(excess) {
             self.processes.remove(&pid);
+        }
+    }
+}
+
+fn collect_placeholder_pids(touch: &TouchRecord, out: &mut HashSet<u32>) {
+    for img in &touch.other_images {
+        if let Some(pid_str) = img.strip_prefix("pid:") {
+            if let Ok(pid) = pid_str.parse::<u32>() {
+                out.insert(pid);
+            }
         }
     }
 }
@@ -1203,6 +1275,41 @@ mod tests {
         assert_eq!(
             tracker.attribute_file("cp-1", Path::new(r"C:\work\other2.txt")),
             Attribution::Other { images: vec!["pwsh.exe".to_string()] }
+        );
+        assert!(tracker.placeholder_pids.is_empty());
+    }
+
+    #[test]
+    fn synthetic_remember_process_image_does_not_evict_actor_root_on_delayed_process_start() {
+        let mut tracker = AttributionTracker::new(TrackerConfig::default());
+        let actor_pid = 8800;
+
+        // 1. Checkpoint registers actor_pid before its ProcessStart ETW event has arrived.
+        tracker.start_checkpoint("cp-1".to_string(), 100, vec![actor("qa-agent", &[actor_pid])]);
+
+        // 2. Live QueryFullProcessImageNameW fallback inserts a synthetic image stub.
+        tracker.remember_process_image(actor_pid, r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe", 105);
+        assert!(tracker.processes[&actor_pid].synthetic);
+
+        // 3. Delayed real ProcessStart arrives for actor_pid -> must NOT treat stub as PID reuse!
+        tracker.on_event(EtwEvent::ProcessStart {
+            pid: actor_pid,
+            parent_pid: 4,
+            image: r"\Device\HarddiskVolume3\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+                .to_string(),
+            timestamp_ms: 106,
+        });
+        assert!(!tracker.processes[&actor_pid].synthetic);
+
+        // 4. Subsequent FileWrite by actor_pid MUST remain Attribution::Agent!
+        tracker.on_event(EtwEvent::FileWrite {
+            pid: actor_pid,
+            path: PathBuf::from(r"C:\work\agent_after_stub.txt"),
+            timestamp_ms: 110,
+        });
+        assert_eq!(
+            tracker.attribute_file("cp-1", Path::new(r"C:\work\agent_after_stub.txt")),
+            Attribution::Agent { actors: vec!["qa-agent".to_string()] }
         );
     }
 }

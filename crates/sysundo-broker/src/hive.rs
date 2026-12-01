@@ -138,8 +138,9 @@ mod win {
     use std::sync::atomic::{AtomicU64, Ordering};
     use sysundo_core::model::RegData;
     use windows_sys::Win32::Foundation::{
-        GetLastError, ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, ERROR_NOT_ALL_ASSIGNED,
-        ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, FALSE, HANDLE, INVALID_HANDLE_VALUE, LUID,
+        GetLastError, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS,
+        ERROR_NOT_ALL_ASSIGNED, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, FALSE, HANDLE,
+        INVALID_HANDLE_VALUE, LUID,
     };
     use windows_sys::Win32::Security::{
         AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED,
@@ -213,8 +214,7 @@ mod win {
                 return Ok(());
             }
             self.active = false;
-            // SAFETY: All child handles under this mount have been closed by the caller.
-            let status = unsafe { RegUnLoadKeyW(HKEY_LOCAL_MACHINE, self.mount_name_w.as_ptr()) };
+            let status = unload_mount_key_with_retry(&self.mount_name_w);
             if status != ERROR_SUCCESS {
                 return Err(format!("RegUnLoadKeyW failed with Win32 error {status}"));
             }
@@ -226,12 +226,28 @@ mod win {
         fn drop(&mut self) {
             if self.active {
                 self.active = false;
-                // SAFETY: Best-effort unwind unload after inner scope closed all child handles.
-                unsafe {
-                    let _ = RegUnLoadKeyW(HKEY_LOCAL_MACHINE, self.mount_name_w.as_ptr());
-                }
+                let _ = unload_mount_key_with_retry(&self.mount_name_w);
             }
         }
+    }
+
+    /// Retry `RegUnLoadKeyW` (10 × 50 ms on `ERROR_ACCESS_DENIED`) so a transient AV/indexer
+    /// handle on `HKLM\sysundo_snap_*` does not fail an otherwise-successful read or leave an
+    /// orphaned hive mounted.
+    fn unload_mount_key_with_retry(mount_name_w: &[u16]) -> u32 {
+        let mut status = ERROR_SUCCESS;
+        for attempt in 0..10u32 {
+            // SAFETY: `mount_name_w` is NUL-terminated and all broker child handles are closed.
+            status = unsafe { RegUnLoadKeyW(HKEY_LOCAL_MACHINE, mount_name_w.as_ptr()) };
+            if status == ERROR_SUCCESS {
+                return ERROR_SUCCESS;
+            }
+            if status != ERROR_ACCESS_DENIED || attempt == 9 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        status
     }
 
     pub(crate) struct StagingFileGuard {
@@ -383,8 +399,7 @@ mod win {
         let mut unloaded = 0usize;
         for name in orphaned {
             let name_w: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-            // SAFETY: `name` was strictly validated by `is_sysundo_mount_key`; privileges enabled.
-            let st = unsafe { RegUnLoadKeyW(HKEY_LOCAL_MACHINE, name_w.as_ptr()) };
+            let st = unload_mount_key_with_retry(&name_w);
             if st == ERROR_SUCCESS {
                 unloaded += 1;
             }
@@ -542,8 +557,8 @@ mod win {
     /// containing a `SymbolicLinkValue` of type `REG_LINK` so a crafted symlink inside a snapshot
     /// hive can never escape into the live registry (`HKLM\SYSTEM`, `Defender`, etc.).
     fn open_subkey_no_links(root: HKEY, clean_subkey: &str) -> Result<Option<OwnedHkey>, String> {
+        reject_if_reg_link(root, "<root>")?;
         if clean_subkey.is_empty() {
-            reject_if_reg_link(root, "<root>")?;
             return Ok(None);
         }
         let mut current: Option<OwnedHkey> = None;

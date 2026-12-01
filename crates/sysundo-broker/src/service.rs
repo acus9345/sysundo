@@ -310,15 +310,14 @@ pub(crate) fn install_binary_to(
 
     if restrict_acl {
         // Re-verify non-reparse handle and enforce protected `BROKER_BIN_SDDL` on final binary.
-        // When reinstalling directly from the already-installed binary (`same_path == true`),
-        // Windows holds a read/execute mapping on the image so `FILE_SHARE_READ` is required.
-        let share_mode = if same_path { FILE_SHARE_READ } else { 0 };
+        // Always pass `FILE_SHARE_READ` so Windows Defender or an existing image mapping (when
+        // `same_path == true`) does not cause a transient `ERROR_SHARING_VIOLATION`.
         // SAFETY: `dst_w` is NUL-terminated.
         let handle = unsafe {
             CreateFileW(
                 dst_w.as_ptr(),
                 READ_CONTROL | WRITE_DAC,
-                share_mode,
+                FILE_SHARE_READ,
                 null(),
                 windows_sys::Win32::Storage::FileSystem::OPEN_EXISTING,
                 FILE_FLAG_OPEN_REPARSE_POINT,

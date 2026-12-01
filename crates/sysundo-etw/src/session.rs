@@ -95,6 +95,7 @@ pub fn snapshot_running_processes() -> Result<Vec<ProcessRecord>, String> {
             alive: true,
             started_ms: now_ms,
             exited_ms: None,
+            synthetic: false,
         });
         // SAFETY: `snap` is valid and `entry` is initialized.
         ok = unsafe { Process32NextW(snap, &mut entry) } != 0;
